@@ -1,0 +1,841 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local VirtualUser = game:GetService("VirtualUser")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local OLD_GUI = PlayerGui:FindFirstChild("RemoteControlHub")
+if OLD_GUI then
+	OLD_GUI:Destroy()
+end
+
+local RemotesFolder = ReplicatedStorage:FindFirstChild("Remotes")
+
+-- ==========================================
+-- KONFIGURASI STATE
+-- ==========================================
+local State = {
+	MenuOpen = true,
+	ActiveTab = "Kerja", -- "Kerja" | "Misi" | "Extra" | "Remotes"
+	AutoWork = false,
+	AutoMission = false,
+	AutoRebirth = false,
+	AutoClaim = false,
+	AntiAfk = true,
+	WorkDelay = 1.5,
+	MissionDelay = 3.0,
+	ExtraDelay = 4.0,
+	CustomArg1 = "",
+	CustomArg2 = "",
+	SavedCFrame = nil,
+}
+
+local JOB_PRESETS = {
+	{ Label = "Pengemis (Kerja)", Remote = "Kerja", Args = { "Pengemis" } },
+	{ Label = "Pengamen (Kerja)", Remote = "Kerja", Args = { "Pengamen" } },
+	{ Label = "Ngamen (Direct)", Remote = "Ngamen", Args = {} },
+	{ Label = "Semir Sepatu", Remote = "Semir", Args = {} },
+	{ Label = "Rongsok", Remote = "Rongsok", Args = {} },
+	{ Label = "Badut", Remote = "Badut", Args = {} },
+	{ Label = "Flop", Remote = "Flop", Args = {} },
+}
+
+local currentPreset = JOB_PRESETS[1]
+
+-- ==========================================
+-- ANTI AFK
+-- ==========================================
+LocalPlayer.Idled:Connect(function()
+	if not State.AntiAfk then
+		return
+	end
+	local cam = workspace.CurrentCamera
+	pcall(function()
+		VirtualUser:CaptureController()
+		if cam then
+			VirtualUser:ClickButton2(Vector2.new(0, 0), cam.CFrame)
+		else
+			VirtualUser:ClickButton2(Vector2.new(0, 0))
+		end
+	end)
+end)
+
+-- ==========================================
+-- HELPER EKSEKUSI REMOTE & TELEPORT
+-- ==========================================
+local function parseArgValue(rawText)
+	if rawText == nil or rawText == "" then
+		return nil
+	end
+	if rawText == "true" then
+		return true
+	elseif rawText == "false" then
+		return false
+	end
+	local num = tonumber(rawText)
+	if num ~= nil then
+		return num
+	end
+	return rawText
+end
+
+local function buildCustomArgs(defaultArgs)
+	local a1 = parseArgValue(State.CustomArg1)
+	local a2 = parseArgValue(State.CustomArg2)
+	if a1 ~= nil and a2 ~= nil then
+		return { a1, a2 }
+	elseif a1 ~= nil then
+		return { a1 }
+	end
+	return defaultArgs or {}
+end
+
+local function triggerRemote(remoteObj, args)
+	if not remoteObj then
+		return false, "Remote tidak ditemukan"
+	end
+	args = args or {}
+
+	if remoteObj:IsA("RemoteEvent") then
+		local ok, err = pcall(function()
+			remoteObj:FireServer(unpack(args))
+		end)
+		return ok, err or "Fired"
+	elseif remoteObj:IsA("RemoteFunction") then
+		task.spawn(function()
+			local ok, res = pcall(function()
+				return remoteObj:InvokeServer(unpack(args))
+			end)
+			if ok then
+				print("[RemoteHub] Invoke", remoteObj.Name, "->", tostring(res))
+			else
+				warn("[RemoteHub] Invoke Error", remoteObj.Name, "->", tostring(res))
+			end
+		end)
+		return true, "Invoked"
+	end
+	return false, "Bukan Remote"
+end
+
+local function getRootPart()
+	local char = LocalPlayer.Character
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function teleportToCFrame(cf)
+	local hrp = getRootPart()
+	if not hrp or not cf then
+		return false, "HumanoidRootPart / CFrame belum tersedia"
+	end
+	hrp.CFrame = cf
+	return true, "Teleport sukses"
+end
+
+-- ==========================================
+-- PEMBUATAN UI
+-- ==========================================
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "RemoteControlHub"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = PlayerGui
+
+local FloatingBtn = Instance.new("TextButton")
+FloatingBtn.Name = "FloatingToggle"
+FloatingBtn.Size = UDim2.new(0, 135, 0, 36)
+FloatingBtn.Position = UDim2.new(0, 16, 0.5, -18)
+FloatingBtn.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+FloatingBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+FloatingBtn.Font = Enum.Font.GothamBold
+FloatingBtn.TextSize = 13
+FloatingBtn.Text = "☰ BUKA MENU"
+FloatingBtn.Visible = false
+FloatingBtn.Parent = ScreenGui
+Instance.new("UICorner", FloatingBtn).CornerRadius = UDim.new(0, 8)
+
+local FloatStroke = Instance.new("UIStroke")
+FloatStroke.Color = Color3.fromRGB(0, 170, 255)
+FloatStroke.Thickness = 1.5
+FloatStroke.Parent = FloatingBtn
+
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "MainFrame"
+MainFrame.Size = UDim2.new(0, 460, 0, 370)
+MainFrame.Position = UDim2.new(0.5, -230, 0.5, -185)
+MainFrame.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
+MainFrame.BorderSizePixel = 0
+MainFrame.Active = true
+MainFrame.Draggable = true
+MainFrame.Parent = ScreenGui
+Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 10)
+
+local MainStroke = Instance.new("UIStroke")
+MainStroke.Color = Color3.fromRGB(55, 62, 78)
+MainStroke.Thickness = 1.5
+MainStroke.Parent = MainFrame
+
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 40)
+Header.BackgroundColor3 = Color3.fromRGB(26, 30, 38)
+Header.BorderSizePixel = 0
+Header.Parent = MainFrame
+Instance.new("UICorner", Header).CornerRadius = UDim.new(0, 10)
+
+local TitleLabel = Instance.new("TextLabel")
+TitleLabel.Size = UDim2.new(1, -180, 1, 0)
+TitleLabel.Position = UDim2.new(0, 12, 0, 0)
+TitleLabel.BackgroundTransparency = 1
+TitleLabel.Text = "REMOTE & AUTO HUB"
+TitleLabel.TextColor3 = Color3.fromRGB(240, 244, 255)
+TitleLabel.Font = Enum.Font.GothamBold
+TitleLabel.TextSize = 13
+TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+TitleLabel.Parent = Header
+
+local AntiAfkHeaderBtn = Instance.new("TextButton")
+AntiAfkHeaderBtn.Size = UDim2.new(0, 92, 0, 26)
+AntiAfkHeaderBtn.Position = UDim2.new(1, -174, 0.5, -13)
+AntiAfkHeaderBtn.BackgroundColor3 = Color3.fromRGB(40, 150, 90)
+AntiAfkHeaderBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+AntiAfkHeaderBtn.Font = Enum.Font.GothamBold
+AntiAfkHeaderBtn.TextSize = 11
+AntiAfkHeaderBtn.Text = "AFK: ON"
+AntiAfkHeaderBtn.Parent = Header
+Instance.new("UICorner", AntiAfkHeaderBtn).CornerRadius = UDim.new(0, 6)
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 68, 0, 26)
+CloseBtn.Position = UDim2.new(1, -76, 0.5, -13)
+CloseBtn.BackgroundColor3 = Color3.fromRGB(200, 55, 65)
+CloseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 12
+CloseBtn.Text = "TUTUP"
+CloseBtn.Parent = Header
+Instance.new("UICorner", CloseBtn).CornerRadius = UDim.new(0, 6)
+
+local function setMenuVisible(visible)
+	State.MenuOpen = visible
+	MainFrame.Visible = visible
+	FloatingBtn.Visible = not visible
+end
+
+CloseBtn.MouseButton1Click:Connect(function() setMenuVisible(false) end)
+FloatingBtn.MouseButton1Click:Connect(function() setMenuVisible(true) end)
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then return end
+	if input.KeyCode == Enum.KeyCode.RightControl or input.KeyCode == Enum.KeyCode.H then
+		setMenuVisible(not State.MenuOpen)
+	end
+end)
+
+-- Tab Bar (4 Tab)
+local TabBar = Instance.new("Frame")
+TabBar.Size = UDim2.new(1, -20, 0, 32)
+TabBar.Position = UDim2.new(0, 10, 0, 48)
+TabBar.BackgroundTransparency = 1
+TabBar.Parent = MainFrame
+
+local function makeTabBtn(text, xScale, xOffset, wScale, wOffset)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(wScale, wOffset, 1, 0)
+	b.Position = UDim2.new(xScale, xOffset, 0, 0)
+	b.BackgroundColor3 = Color3.fromRGB(36, 40, 50)
+	b.TextColor3 = Color3.fromRGB(200, 205, 220)
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 11
+	b.Text = text
+	b.Parent = TabBar
+	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+	return b
+end
+
+local TabKerjaBtn = makeTabBtn("AUTO KERJA", 0, 0, 0.25, -4)
+local TabMisiBtn = makeTabBtn("AUTO MISI", 0.25, 2, 0.25, -4)
+local TabExtraBtn = makeTabBtn("EXTRA", 0.5, 4, 0.25, -4)
+local TabRemotesBtn = makeTabBtn("REMOTES", 0.75, 6, 0.25, -6)
+
+local PageKerja = Instance.new("Frame")
+PageKerja.Size = UDim2.new(1, -20, 1, -92)
+PageKerja.Position = UDim2.new(0, 10, 0, 86)
+PageKerja.BackgroundTransparency = 1
+PageKerja.Parent = MainFrame
+
+local PageMisi = Instance.new("Frame")
+PageMisi.Size = UDim2.new(1, -20, 1, -92)
+PageMisi.Position = UDim2.new(0, 10, 0, 86)
+PageMisi.BackgroundTransparency = 1
+PageMisi.Parent = MainFrame
+
+local PageExtra = Instance.new("Frame")
+PageExtra.Size = UDim2.new(1, -20, 1, -92)
+PageExtra.Position = UDim2.new(0, 10, 0, 86)
+PageExtra.BackgroundTransparency = 1
+PageExtra.Parent = MainFrame
+
+local PageRemotes = Instance.new("Frame")
+PageRemotes.Size = UDim2.new(1, -20, 1, -92)
+PageRemotes.Position = UDim2.new(0, 10, 0, 86)
+PageRemotes.BackgroundTransparency = 1
+PageRemotes.Parent = MainFrame
+
+local function setActiveTabStyle(btn, active)
+	btn.BackgroundColor3 = active and Color3.fromRGB(0, 145, 230) or Color3.fromRGB(36, 40, 50)
+	btn.TextColor3 = active and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(200, 205, 220)
+end
+
+local function switchTab(tabName)
+	State.ActiveTab = tabName
+	PageKerja.Visible = (tabName == "Kerja")
+	PageMisi.Visible = (tabName == "Misi")
+	PageExtra.Visible = (tabName == "Extra")
+	PageRemotes.Visible = (tabName == "Remotes")
+	setActiveTabStyle(TabKerjaBtn, tabName == "Kerja")
+	setActiveTabStyle(TabMisiBtn, tabName == "Misi")
+	setActiveTabStyle(TabExtraBtn, tabName == "Extra")
+	setActiveTabStyle(TabRemotesBtn, tabName == "Remotes")
+end
+
+switchTab("Kerja")
+TabKerjaBtn.MouseButton1Click:Connect(function() switchTab("Kerja") end)
+TabMisiBtn.MouseButton1Click:Connect(function() switchTab("Misi") end)
+TabExtraBtn.MouseButton1Click:Connect(function() switchTab("Extra") end)
+TabRemotesBtn.MouseButton1Click:Connect(function() switchTab("Remotes") end)
+
+-- ==========================================
+-- TAB 1: AUTO KERJA
+-- ==========================================
+local StatusText = Instance.new("TextLabel")
+StatusText.Size = UDim2.new(1, 0, 0, 22)
+StatusText.Position = UDim2.new(0, 0, 0, 0)
+StatusText.BackgroundTransparency = 1
+StatusText.Text = "Status: NONAKTIF | Target: " .. currentPreset.Label
+StatusText.TextColor3 = Color3.fromRGB(180, 190, 210)
+StatusText.Font = Enum.Font.GothamMedium
+StatusText.TextSize = 12
+StatusText.TextXAlignment = Enum.TextXAlignment.Left
+StatusText.Parent = PageKerja
+
+local PresetScroll = Instance.new("ScrollingFrame")
+PresetScroll.Size = UDim2.new(1, 0, 0, 86)
+PresetScroll.Position = UDim2.new(0, 0, 0, 26)
+PresetScroll.BackgroundColor3 = Color3.fromRGB(24, 27, 35)
+PresetScroll.BorderSizePixel = 0
+PresetScroll.ScrollBarThickness = 4
+PresetScroll.CanvasSize = UDim2.new(0, 0, 0, #JOB_PRESETS * 30)
+PresetScroll.Parent = PageKerja
+Instance.new("UIListLayout", PresetScroll).Padding = UDim.new(0, 4)
+
+local presetButtons = {}
+for idx, preset in ipairs(JOB_PRESETS) do
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, -8, 0, 26)
+	btn.BackgroundColor3 = (idx == 1) and Color3.fromRGB(0, 120, 195) or Color3.fromRGB(34, 38, 48)
+	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	btn.Font = Enum.Font.GothamMedium
+	btn.TextSize = 12
+	btn.Text = "  " .. preset.Label .. "  [" .. preset.Remote .. "]"
+	btn.TextXAlignment = Enum.TextXAlignment.Left
+	btn.Parent = PresetScroll
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+
+	presetButtons[idx] = btn
+	btn.MouseButton1Click:Connect(function()
+		currentPreset = preset
+		for i, b in ipairs(presetButtons) do
+			b.BackgroundColor3 = (i == idx) and Color3.fromRGB(0, 120, 195) or Color3.fromRGB(34, 38, 48)
+		end
+		StatusText.Text = string.format(
+			"Status: %s | Target: %s",
+			State.AutoWork and "AKTIF" or "NONAKTIF",
+			currentPreset.Label
+		)
+	end)
+end
+
+local Arg1Box = Instance.new("TextBox")
+Arg1Box.Size = UDim2.new(0.35, -4, 0, 30)
+Arg1Box.Position = UDim2.new(0, 0, 0, 120)
+Arg1Box.BackgroundColor3 = Color3.fromRGB(28, 32, 42)
+Arg1Box.TextColor3 = Color3.fromRGB(255, 255, 255)
+Arg1Box.PlaceholderText = "Arg1 (opsional)"
+Arg1Box.Text = ""
+Arg1Box.Font = Enum.Font.Gotham
+Arg1Box.TextSize = 12
+Arg1Box.ClearTextOnFocus = false
+Arg1Box.Parent = PageKerja
+Instance.new("UICorner", Arg1Box).CornerRadius = UDim.new(0, 6)
+
+local Arg2Box = Instance.new("TextBox")
+Arg2Box.Size = UDim2.new(0.35, -4, 0, 30)
+Arg2Box.Position = UDim2.new(0.35, 2, 0, 120)
+Arg2Box.BackgroundColor3 = Color3.fromRGB(28, 32, 42)
+Arg2Box.TextColor3 = Color3.fromRGB(255, 255, 255)
+Arg2Box.PlaceholderText = "Arg2 (opsional)"
+Arg2Box.Text = ""
+Arg2Box.Font = Enum.Font.Gotham
+Arg2Box.TextSize = 12
+Arg2Box.ClearTextOnFocus = false
+Arg2Box.Parent = PageKerja
+Instance.new("UICorner", Arg2Box).CornerRadius = UDim.new(0, 6)
+
+local DelayBox = Instance.new("TextBox")
+DelayBox.Size = UDim2.new(0.3, 0, 0, 30)
+DelayBox.Position = UDim2.new(0.7, 4, 0, 120)
+DelayBox.BackgroundColor3 = Color3.fromRGB(28, 32, 42)
+DelayBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+DelayBox.PlaceholderText = "Jeda (dtk)"
+DelayBox.Text = tostring(State.WorkDelay)
+DelayBox.Font = Enum.Font.Gotham
+DelayBox.TextSize = 12
+DelayBox.ClearTextOnFocus = false
+DelayBox.Parent = PageKerja
+Instance.new("UICorner", DelayBox).CornerRadius = UDim.new(0, 6)
+
+Arg1Box:GetPropertyChangedSignal("Text"):Connect(function() State.CustomArg1 = Arg1Box.Text end)
+Arg2Box:GetPropertyChangedSignal("Text"):Connect(function() State.CustomArg2 = Arg2Box.Text end)
+DelayBox:GetPropertyChangedSignal("Text"):Connect(function()
+	local n = tonumber(DelayBox.Text)
+	if n and n >= 0.1 then
+		State.WorkDelay = n
+	end
+end)
+
+local ToggleAutoBtn = Instance.new("TextButton")
+ToggleAutoBtn.Size = UDim2.new(0.65, -4, 0, 38)
+ToggleAutoBtn.Position = UDim2.new(0, 0, 0, 160)
+ToggleAutoBtn.BackgroundColor3 = Color3.fromRGB(40, 165, 85)
+ToggleAutoBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+ToggleAutoBtn.Font = Enum.Font.GothamBold
+ToggleAutoBtn.TextSize = 13
+ToggleAutoBtn.Text = "▶ MULAI AUTO KERJA"
+ToggleAutoBtn.Parent = PageKerja
+Instance.new("UICorner", ToggleAutoBtn).CornerRadius = UDim.new(0, 7)
+
+local TestOnceBtn = Instance.new("TextButton")
+TestOnceBtn.Size = UDim2.new(0.35, 0, 0, 38)
+TestOnceBtn.Position = UDim2.new(0.65, 4, 0, 160)
+TestOnceBtn.BackgroundColor3 = Color3.fromRGB(55, 65, 85)
+TestOnceBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+TestOnceBtn.Font = Enum.Font.GothamBold
+TestOnceBtn.TextSize = 12
+TestOnceBtn.Text = "TEST 1X"
+TestOnceBtn.Parent = PageKerja
+Instance.new("UICorner", TestOnceBtn).CornerRadius = UDim.new(0, 7)
+
+local HintLabel = Instance.new("TextLabel")
+HintLabel.Size = UDim2.new(1, 0, 0, 36)
+HintLabel.Position = UDim2.new(0, 0, 0, 204)
+HintLabel.BackgroundTransparency = 1
+HintLabel.TextWrapped = true
+HintLabel.Text = "Shortcut: [H] atau [RightCtrl] untuk Buka/Tutup menu."
+HintLabel.TextColor3 = Color3.fromRGB(140, 150, 170)
+HintLabel.Font = Enum.Font.Gotham
+HintLabel.TextSize = 11
+HintLabel.TextXAlignment = Enum.TextXAlignment.Left
+HintLabel.Parent = PageKerja
+
+local function executeWorkStep()
+	if not RemotesFolder then
+		StatusText.Text = "Error: Folder ReplicatedStorage.Remotes tidak ditemukan!"
+		return
+	end
+	local remote = RemotesFolder:FindFirstChild(currentPreset.Remote)
+	local args = buildCustomArgs(currentPreset.Args)
+	local ok, msg = triggerRemote(remote, args)
+	if not ok then
+		StatusText.Text = "Gagal (" .. currentPreset.Remote .. "): " .. tostring(msg)
+	end
+end
+
+ToggleAutoBtn.MouseButton1Click:Connect(function()
+	State.AutoWork = not State.AutoWork
+	if State.AutoWork then
+		ToggleAutoBtn.BackgroundColor3 = Color3.fromRGB(210, 65, 65)
+		ToggleAutoBtn.Text = "■ STOP AUTO KERJA"
+	else
+		ToggleAutoBtn.BackgroundColor3 = Color3.fromRGB(40, 165, 85)
+		ToggleAutoBtn.Text = "▶ MULAI AUTO KERJA"
+	end
+	StatusText.Text = string.format(
+		"Status: %s | Target: %s",
+		State.AutoWork and "AKTIF" or "NONAKTIF",
+		currentPreset.Label
+	)
+end)
+
+TestOnceBtn.MouseButton1Click:Connect(function()
+	executeWorkStep()
+end)
+
+-- ==========================================
+-- TAB 2: AUTO MISI & ANTI AFK
+-- ==========================================
+local MissionStatus = Instance.new("TextLabel")
+MissionStatus.Size = UDim2.new(1, 0, 0, 24)
+MissionStatus.Position = UDim2.new(0, 0, 0, 0)
+MissionStatus.BackgroundTransparency = 1
+MissionStatus.Text = "Auto Misi: NONAKTIF | Anti AFK: AKTIF"
+MissionStatus.TextColor3 = Color3.fromRGB(190, 200, 220)
+MissionStatus.Font = Enum.Font.GothamMedium
+MissionStatus.TextSize = 12
+MissionStatus.TextXAlignment = Enum.TextXAlignment.Left
+MissionStatus.Parent = PageMisi
+
+local MissionDelayBox = Instance.new("TextBox")
+MissionDelayBox.Size = UDim2.new(1, 0, 0, 32)
+MissionDelayBox.Position = UDim2.new(0, 0, 0, 30)
+MissionDelayBox.BackgroundColor3 = Color3.fromRGB(28, 32, 42)
+MissionDelayBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+MissionDelayBox.PlaceholderText = "Jeda Auto Misi (detik, default 3.0)"
+MissionDelayBox.Text = tostring(State.MissionDelay)
+MissionDelayBox.Font = Enum.Font.Gotham
+MissionDelayBox.TextSize = 12
+MissionDelayBox.ClearTextOnFocus = false
+MissionDelayBox.Parent = PageMisi
+Instance.new("UICorner", MissionDelayBox).CornerRadius = UDim.new(0, 6)
+
+MissionDelayBox:GetPropertyChangedSignal("Text"):Connect(function()
+	local n = tonumber(MissionDelayBox.Text)
+	if n and n >= 0.5 then
+		State.MissionDelay = n
+	end
+end)
+
+local ToggleMissionBtn = Instance.new("TextButton")
+ToggleMissionBtn.Size = UDim2.new(0.65, -4, 0, 38)
+ToggleMissionBtn.Position = UDim2.new(0, 0, 0, 72)
+ToggleMissionBtn.BackgroundColor3 = Color3.fromRGB(40, 165, 85)
+ToggleMissionBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+ToggleMissionBtn.Font = Enum.Font.GothamBold
+ToggleMissionBtn.TextSize = 13
+ToggleMissionBtn.Text = "▶ MULAI AUTO MISI"
+ToggleMissionBtn.Parent = PageMisi
+Instance.new("UICorner", ToggleMissionBtn).CornerRadius = UDim.new(0, 7)
+
+local ClaimMissionOnceBtn = Instance.new("TextButton")
+ClaimMissionOnceBtn.Size = UDim2.new(0.35, 0, 0, 38)
+ClaimMissionOnceBtn.Position = UDim2.new(0.65, 4, 0, 72)
+ClaimMissionOnceBtn.BackgroundColor3 = Color3.fromRGB(55, 65, 85)
+ClaimMissionOnceBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+ClaimMissionOnceBtn.Font = Enum.Font.GothamBold
+ClaimMissionOnceBtn.TextSize = 12
+ClaimMissionOnceBtn.Text = "CEK / KLAIM 1X"
+ClaimMissionOnceBtn.Parent = PageMisi
+Instance.new("UICorner", ClaimMissionOnceBtn).CornerRadius = UDim.new(0, 7)
+
+local AntiAfkTabBtn = Instance.new("TextButton")
+AntiAfkTabBtn.Size = UDim2.new(1, 0, 0, 36)
+AntiAfkTabBtn.Position = UDim2.new(0, 0, 0, 120)
+AntiAfkTabBtn.BackgroundColor3 = Color3.fromRGB(40, 150, 90)
+AntiAfkTabBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+AntiAfkTabBtn.Font = Enum.Font.GothamBold
+AntiAfkTabBtn.TextSize = 12
+AntiAfkTabBtn.Text = "ANTI AFK: AKTIF (KLIK UNTUK TOGGLE)"
+AntiAfkTabBtn.Parent = PageMisi
+Instance.new("UICorner", AntiAfkTabBtn).CornerRadius = UDim.new(0, 7)
+
+local function syncAntiAfkUI()
+	if State.AntiAfk then
+		AntiAfkHeaderBtn.BackgroundColor3 = Color3.fromRGB(40, 150, 90)
+		AntiAfkHeaderBtn.Text = "AFK: ON"
+		AntiAfkTabBtn.BackgroundColor3 = Color3.fromRGB(40, 150, 90)
+		AntiAfkTabBtn.Text = "ANTI AFK: AKTIF (KLIK UNTUK TOGGLE)"
+	else
+		AntiAfkHeaderBtn.BackgroundColor3 = Color3.fromRGB(70, 75, 88)
+		AntiAfkHeaderBtn.Text = "AFK: OFF"
+		AntiAfkTabBtn.BackgroundColor3 = Color3.fromRGB(80, 50, 55)
+		AntiAfkTabBtn.Text = "ANTI AFK: NONAKTIF (KLIK UNTUK TOGGLE)"
+	end
+	MissionStatus.Text = string.format(
+		"Auto Misi: %s | Anti AFK: %s",
+		State.AutoMission and "AKTIF" or "NONAKTIF",
+		State.AntiAfk and "AKTIF" or "NONAKTIF"
+	)
+end
+
+AntiAfkTabBtn.MouseButton1Click:Connect(function()
+	State.AntiAfk = not State.AntiAfk
+	syncAntiAfkUI()
+end)
+
+AntiAfkHeaderBtn.MouseButton1Click:Connect(function()
+	State.AntiAfk = not State.AntiAfk
+	syncAntiAfkUI()
+end)
+
+local function findRemotesByKeywords(keywords)
+	local found = {}
+	if not RemotesFolder then return found end
+	for _, r in ipairs(RemotesFolder:GetChildren()) do
+		if r:IsA("RemoteEvent") or r:IsA("RemoteFunction") then
+			local low = string.lower(r.Name)
+			for _, kw in ipairs(keywords) do
+				if string.find(low, kw, 1, true) then
+					table.insert(found, r)
+					break
+				end
+			end
+		end
+	end
+	return found
+end
+
+local function executeMissionStep()
+	local missionRemotes = findRemotesByKeywords({ "misi", "quest", "klaim" })
+	if #missionRemotes == 0 then
+		MissionStatus.Text = "Tidak ada remote misi/quest terdeteksi di Remotes."
+		return
+	end
+	local args = buildCustomArgs({})
+	for _, r in ipairs(missionRemotes) do
+		triggerRemote(r, args)
+	end
+end
+
+ToggleMissionBtn.MouseButton1Click:Connect(function()
+	State.AutoMission = not State.AutoMission
+	if State.AutoMission then
+		ToggleMissionBtn.BackgroundColor3 = Color3.fromRGB(210, 65, 65)
+		ToggleMissionBtn.Text = "■ STOP AUTO MISI"
+	else
+		ToggleMissionBtn.BackgroundColor3 = Color3.fromRGB(40, 165, 85)
+		ToggleMissionBtn.Text = "▶ MULAI AUTO MISI"
+	end
+	syncAntiAfkUI()
+end)
+
+ClaimMissionOnceBtn.MouseButton1Click:Connect(function()
+	executeMissionStep()
+end)
+
+-- ==========================================
+-- TAB 3: EXTRA (AUTO REBIRTH, AUTO KLAIM, TP)
+-- ==========================================
+local ExtraStatus = Instance.new("TextLabel")
+ExtraStatus.Size = UDim2.new(1, 0, 0, 24)
+ExtraStatus.Position = UDim2.new(0, 0, 0, 0)
+ExtraStatus.BackgroundTransparency = 1
+ExtraStatus.Text = "Rebirth: OFF | Klaim: OFF | Posisi TP: Belum disimpan"
+ExtraStatus.TextColor3 = Color3.fromRGB(190, 200, 220)
+ExtraStatus.Font = Enum.Font.GothamMedium
+ExtraStatus.TextSize = 11
+ExtraStatus.TextXAlignment = Enum.TextXAlignment.Left
+ExtraStatus.Parent = PageExtra
+
+local RebirthBtn = Instance.new("TextButton")
+RebirthBtn.Size = UDim2.new(0.5, -4, 0, 36)
+RebirthBtn.Position = UDim2.new(0, 0, 0, 30)
+RebirthBtn.BackgroundColor3 = Color3.fromRGB(45, 52, 68)
+RebirthBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+RebirthBtn.Font = Enum.Font.GothamBold
+RebirthBtn.TextSize = 12
+RebirthBtn.Text = "AUTO REBIRTH: OFF"
+RebirthBtn.Parent = PageExtra
+Instance.new("UICorner", RebirthBtn).CornerRadius = UDim.new(0, 6)
+
+local ClaimBtn = Instance.new("TextButton")
+ClaimBtn.Size = UDim2.new(0.5, -4, 0, 36)
+ClaimBtn.Position = UDim2.new(0.5, 4, 0, 30)
+ClaimBtn.BackgroundColor3 = Color3.fromRGB(45, 52, 68)
+ClaimBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+ClaimBtn.Font = Enum.Font.GothamBold
+ClaimBtn.TextSize = 12
+ClaimBtn.Text = "AUTO KLAIM (DAPAT): OFF"
+ClaimBtn.Parent = PageExtra
+Instance.new("UICorner", ClaimBtn).CornerRadius = UDim.new(0, 6)
+
+local SavePosBtn = Instance.new("TextButton")
+SavePosBtn.Size = UDim2.new(0.5, -4, 0, 36)
+SavePosBtn.Position = UDim2.new(0, 0, 0, 74)
+SavePosBtn.BackgroundColor3 = Color3.fromRGB(0, 125, 205)
+SavePosBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+SavePosBtn.Font = Enum.Font.GothamBold
+SavePosBtn.TextSize = 12
+SavePosBtn.Text = "SIMPAN POSISI TP"
+SavePosBtn.Parent = PageExtra
+Instance.new("UICorner", SavePosBtn).CornerRadius = UDim.new(0, 6)
+
+local TpSavedBtn = Instance.new("TextButton")
+TpSavedBtn.Size = UDim2.new(0.5, -4, 0, 36)
+TpSavedBtn.Position = UDim2.new(0.5, 4, 0, 74)
+TpSavedBtn.BackgroundColor3 = Color3.fromRGB(85, 65, 165)
+TpSavedBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+TpSavedBtn.Font = Enum.Font.GothamBold
+TpSavedBtn.TextSize = 12
+TpSavedBtn.Text = "TP KE POSISI TERSIMPAN"
+TpSavedBtn.Parent = PageExtra
+Instance.new("UICorner", TpSavedBtn).CornerRadius = UDim.new(0, 6)
+
+local function refreshExtraStatus()
+	ExtraStatus.Text = string.format(
+		"Rebirth: %s | Klaim: %s | Posisi TP: %s",
+		State.AutoRebirth and "ON" or "OFF",
+		State.AutoClaim and "ON" or "OFF",
+		State.SavedCFrame and "Tersimpan" or "Belum disimpan"
+	)
+end
+
+RebirthBtn.MouseButton1Click:Connect(function()
+	State.AutoRebirth = not State.AutoRebirth
+	RebirthBtn.Text = "AUTO REBIRTH: " .. (State.AutoRebirth and "ON" or "OFF")
+	RebirthBtn.BackgroundColor3 = State.AutoRebirth and Color3.fromRGB(210, 65, 65) or Color3.fromRGB(45, 52, 68)
+	refreshExtraStatus()
+end)
+
+ClaimBtn.MouseButton1Click:Connect(function()
+	State.AutoClaim = not State.AutoClaim
+	ClaimBtn.Text = "AUTO KLAIM (DAPAT): " .. (State.AutoClaim and "ON" or "OFF")
+	ClaimBtn.BackgroundColor3 = State.AutoClaim and Color3.fromRGB(210, 65, 65) or Color3.fromRGB(45, 52, 68)
+	refreshExtraStatus()
+end)
+
+SavePosBtn.MouseButton1Click:Connect(function()
+	local hrp = getRootPart()
+	if hrp then
+		State.SavedCFrame = hrp.CFrame
+		refreshExtraStatus()
+	end
+end)
+
+TpSavedBtn.MouseButton1Click:Connect(function()
+	local ok, msg = teleportToCFrame(State.SavedCFrame)
+	if not ok then
+		ExtraStatus.Text = msg
+	end
+end)
+
+local function executeExtraStep()
+	if State.AutoRebirth then
+		local rbRemotes = findRemotesByKeywords({ "rebirth" })
+		for _, r in ipairs(rbRemotes) do
+			triggerRemote(r, buildCustomArgs({}))
+		end
+	end
+	if State.AutoClaim then
+		local claimRemotes = findRemotesByKeywords({ "dapat", "claim", "reward", "gaji" })
+		for _, r in ipairs(claimRemotes) do
+			triggerRemote(r, buildCustomArgs({}))
+		end
+	end
+end
+
+-- ==========================================
+-- TAB 4: AKSES SEMUA REMOTE
+-- ==========================================
+local SearchBox = Instance.new("TextBox")
+SearchBox.Size = UDim2.new(1, 0, 0, 30)
+SearchBox.Position = UDim2.new(0, 0, 0, 0)
+SearchBox.BackgroundColor3 = Color3.fromRGB(28, 32, 42)
+SearchBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+SearchBox.PlaceholderText = "Cari nama remote (contoh: Kerja, Toko, Misi, Rebirth)..."
+SearchBox.Text = ""
+SearchBox.Font = Enum.Font.Gotham
+SearchBox.TextSize = 12
+SearchBox.ClearTextOnFocus = false
+SearchBox.Parent = PageRemotes
+Instance.new("UICorner", SearchBox).CornerRadius = UDim.new(0, 6)
+
+local RemotesScroll = Instance.new("ScrollingFrame")
+RemotesScroll.Size = UDim2.new(1, 0, 1, -38)
+RemotesScroll.Position = UDim2.new(0, 0, 0, 36)
+RemotesScroll.BackgroundColor3 = Color3.fromRGB(22, 25, 32)
+RemotesScroll.BorderSizePixel = 0
+RemotesScroll.ScrollBarThickness = 5
+RemotesScroll.Parent = PageRemotes
+Instance.new("UIListLayout", RemotesScroll).Padding = UDim.new(0, 4)
+
+local function populateRemotesList(filterText)
+	for _, child in ipairs(RemotesScroll:GetChildren()) do
+		if child:IsA("Frame") then
+			child:Destroy()
+		end
+	end
+	if not RemotesFolder then return end
+
+	local query = string.lower(filterText or "")
+	local count = 0
+	local allRemotes = RemotesFolder:GetChildren()
+	table.sort(allRemotes, function(a, b) return a.Name < b.Name end)
+
+	for _, rem in ipairs(allRemotes) do
+		if (rem:IsA("RemoteEvent") or rem:IsA("RemoteFunction")) then
+			if query == "" or string.find(string.lower(rem.Name), query, 1, true) then
+				count += 1
+				local row = Instance.new("Frame")
+				row.Size = UDim2.new(1, -8, 0, 30)
+				row.BackgroundColor3 = Color3.fromRGB(32, 36, 46)
+				row.Parent = RemotesScroll
+				Instance.new("UICorner", row).CornerRadius = UDim.new(0, 5)
+
+				local nameLbl = Instance.new("TextLabel")
+				nameLbl.Size = UDim2.new(1, -86, 1, 0)
+				nameLbl.Position = UDim2.new(0, 8, 0, 0)
+				nameLbl.BackgroundTransparency = 1
+				nameLbl.Text = string.format("%s (%s)", rem.Name, rem:IsA("RemoteEvent") and "RE" or "RF")
+				nameLbl.TextColor3 = Color3.fromRGB(235, 240, 250)
+				nameLbl.Font = Enum.Font.GothamMedium
+				nameLbl.TextSize = 11
+				nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+				nameLbl.Parent = row
+
+				local fireBtn = Instance.new("TextButton")
+				fireBtn.Size = UDim2.new(0, 72, 0, 22)
+				fireBtn.Position = UDim2.new(1, -76, 0.5, -11)
+				fireBtn.BackgroundColor3 = Color3.fromRGB(0, 140, 220)
+				fireBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+				fireBtn.Font = Enum.Font.GothamBold
+				fireBtn.TextSize = 11
+				fireBtn.Text = "JALANKAN"
+				fireBtn.Parent = row
+				Instance.new("UICorner", fireBtn).CornerRadius = UDim.new(0, 4)
+
+				fireBtn.MouseButton1Click:Connect(function()
+					local args = buildCustomArgs({})
+					triggerRemote(rem, args)
+					fireBtn.Text = "TERKIRIM"
+					task.delay(0.6, function()
+						if fireBtn and fireBtn.Parent then
+							fireBtn.Text = "JALANKAN"
+						end
+					end)
+				end)
+			end
+		end
+	end
+
+	RemotesScroll.CanvasSize = UDim2.new(0, 0, 0, count * 34)
+end
+
+SearchBox:GetPropertyChangedSignal("Text"):Connect(function()
+	populateRemotesList(SearchBox.Text)
+end)
+
+populateRemotesList("")
+
+-- ==========================================
+-- LOOP UTAMA
+-- ==========================================
+local lastWorkTick = 0
+local lastMissionTick = 0
+local lastExtraTick = 0
+
+RunService.Heartbeat:Connect(function()
+	local now = os.clock()
+	if State.AutoWork and (now - lastWorkTick) >= State.WorkDelay then
+		lastWorkTick = now
+		executeWorkStep()
+	end
+	if State.AutoMission and (now - lastMissionTick) >= State.MissionDelay then
+		lastMissionTick = now
+		executeMissionStep()
+	end
+	if (State.AutoRebirth or State.AutoClaim) and (now - lastExtraTick) >= State.ExtraDelay then
+		lastExtraTick = now
+		executeExtraStep()
+	end
+end)
