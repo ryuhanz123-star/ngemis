@@ -1,0 +1,771 @@
+-- Warung & Kost Automation Controller (Diselaraskan dengan WarungHud & Map)
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local remotes = ReplicatedStorage:WaitForChild("Remotes")
+
+local shopAction = remotes:WaitForChild("ShopAction")
+local playerAction = remotes:WaitForChild("PlayerAction")
+local juraganEvent = remotes:FindFirstChild("JuraganEvent")
+local juraganAction = remotes:FindFirstChild("JuraganAction")
+local kosAction = remotes:FindFirstChild("KosAction")
+local notifyEvent = remotes:FindFirstChild("Notify")
+local satePrep = remotes:FindFirstChild("SatePrep")
+
+-- ==========================================
+-- KONFIGURASI
+-- ==========================================
+local CONFIG = {
+	EmptyThreshold = 0, -- Beli baru jalan saat stok habis (0)
+	TargetStock = 15, -- Target pas 15
+
+	BuyInterval = 1.0,
+	BuyPendingTimeout = 4.5,
+	PalletFullCooldown = 12.0,
+
+	RefillInterval = 1.4,
+	RefillCooldown = 3.5,
+
+	KostInterval = 2.0,
+	KostCooldown = 8.0,
+
+	DeliveryInterval = 2.0,
+	DeliveryCooldown = 4.0,
+
+	SpecialInterval = 1.5,
+	SpecialAcceptCooldown = 5.0,
+	SpecialDeliverCooldown = 3.0,
+}
+
+local STATES = {
+	AutoBuy = false,
+	AutoRefill = false,
+	AutoSpecialCustomer = false,
+	AutoDelivery = false,
+	AutoKost = false,
+}
+
+local STOCK_TARGETS = {
+	-- 8 item box warung (sesuai WarungHud.ShopPanel.Content.Page_orders.ListHolder.List.Cards.Box_*)
+	{ key = "box_air", mode = "box", id = "air", cardName = "Box_air", nameAliases = { "box_air", "air", "rak_air" }, textMatchers = { "air mineral" } },
+	{ key = "box_jajan", mode = "box", id = "jajan", cardName = "Box_jajan", nameAliases = { "box_jajan", "jajan", "rak_jajan" }, textMatchers = { "jajan", "keripik" } },
+	{ key = "box_mie", mode = "box", id = "mie", cardName = "Box_mie", nameAliases = { "box_mie", "mie", "rak_mie" }, textMatchers = { "mi instan", "mie" } },
+	{ key = "box_sabun", mode = "box", id = "sabun", cardName = "Box_sabun", nameAliases = { "box_sabun", "sabun", "rak_sabun" }, textMatchers = { "sabun" } },
+	{ key = "box_dingin", mode = "box", id = "dingin", cardName = "Box_dingin", nameAliases = { "box_dingin", "dingin", "rak_dingin" }, textMatchers = { "minuman dingin", "dingin" } },
+	{ key = "box_kopi", mode = "box", id = "kopi", cardName = "Box_kopi", nameAliases = { "box_kopi", "kopi", "rak_kopi" }, textMatchers = { "kopi" } },
+	{ key = "box_telur", mode = "box", id = "telur", cardName = "Box_telur", nameAliases = { "box_telur", "telur", "rak_telur" }, textMatchers = { "telur" } },
+	{ key = "box_beras", mode = "box", id = "beras", cardName = "Box_beras", nameAliases = { "box_beras", "beras", "rak_beras" }, textMatchers = { "beras" } },
+
+	-- Teh biasa, teh susu, teh lemon (masing-masing target 15)
+	{ key = "buy_teh", mode = "buy", id = "teh", cardName = "teh", nameAliases = { "teh", "teh_biasa", "tehbiasa", "teko" }, textMatchers = { "teh & gula", "teh biasa", "es teh" } },
+	{ key = "buy_lemon", mode = "buy", id = "lemon", cardName = "lemon", nameAliases = { "lemon", "teh_lemon", "tehlemon" }, textMatchers = { "lemon", "teh lemon" } },
+	{ key = "buy_susu", mode = "buy", id = "susu", cardName = "susu", nameAliases = { "susu", "teh_susu", "tehsusu", "susu_kental" }, textMatchers = { "susu kental", "susu", "teh susu" } },
+
+	-- Sate (target 15)
+	{ key = "sate", mode = "sate", id = "sate", cardName = "daging", nameAliases = { "sate", "daging", "daging_sate", "panggangan" }, textMatchers = { "daging sate", "sate", "bakar sate" } },
+}
+
+-- ==========================================
+-- STATE ANTI-SPAM & TRACKING
+-- ==========================================
+local buyPending = {}
+local itemPalletBlockUntil = {}
+local globalPalletFullUntil = 0
+local refillCooldowns = {}
+local specialOrders = {}
+local lastKostClaim = 0
+local lastDeliverySent = 0
+
+local kostState = {
+	hasCheckData = false,
+	isFull = false,
+	net = 0,
+	lastRequestRoom = nil,
+	lastRequestProduct = nil,
+}
+
+local function getRentBoxSubtitle()
+	local warungHud = playerGui:FindFirstChild("WarungHud")
+	if warungHud then
+		local sub = warungHud:FindFirstChild("TasksDock")
+			and warungHud.TasksDock:FindFirstChild("TasksPanel")
+			and warungHud.TasksDock.TasksPanel:FindFirstChild("Body")
+			and warungHud.TasksDock.TasksPanel.Body:FindFirstChild("RentBox")
+			and warungHud.TasksDock.TasksPanel.Body.RentBox:FindFirstChild("Subtitle")
+		if sub and (sub:IsA("TextLabel") or sub:IsA("TextButton")) then
+			return tostring(sub.Text)
+		end
+	end
+	return ""
+end
+
+local function isKostFullNow()
+	local rentSub = string.lower(getRentBoxSubtitle())
+	if string.find(rentSub, "penuh", 1, true) or string.find(rentSub, "full", 1, true) then
+		return true
+	end
+
+	for _, root in ipairs({ playerGui, workspace }) do
+		for _, obj in ipairs(root:GetDescendants()) do
+			if obj:IsA("TextLabel") or obj:IsA("TextButton") then
+				local txt = string.lower(tostring(obj.Text))
+				if string.find(txt, "penuh", 1, true) or string.find(txt, "full", 1, true) then
+					local anc = obj:FindFirstAncestorWhichIsA("ScreenGui")
+					if anc and (string.find(string.lower(anc.Name), "warung", 1, true) or string.find(string.lower(anc.Name), "kos", 1, true) or string.find(string.lower(anc.Name), "kost", 1, true) or string.find(string.lower(anc.Name), "juragan", 1, true)) then
+						return true
+					end
+				end
+			end
+
+			for attrName, attrVal in pairs(obj:GetAttributes()) do
+				local lowerAttr = string.lower(tostring(attrName))
+				if (string.find(lowerAttr, "full", 1, true) or string.find(lowerAttr, "penuh", 1, true)) and attrVal == true then
+					return true
+				end
+			end
+		end
+	end
+
+	return kostState.hasCheckData and kostState.isFull
+end
+
+if juraganEvent and juraganEvent:IsA("RemoteEvent") then
+	juraganEvent.OnClientEvent:Connect(function(mode, payload)
+		if mode == "check" and typeof(payload) == "table" then
+			kostState.hasCheckData = true
+			kostState.net = tonumber(payload.net) or 0
+			if payload.full == true or payload.isFull == true or payload.maxed == true then
+				kostState.isFull = true
+			end
+		elseif mode == "request" and typeof(payload) == "table" then
+			kostState.lastRequestRoom = payload.room
+			kostState.lastRequestProduct = payload.product
+		elseif mode == "collected" or mode == "claimed" or mode == "collect" then
+			kostState.isFull = false
+			kostState.net = 0
+			lastKostClaim = os.clock()
+		end
+	end)
+end
+
+if notifyEvent and notifyEvent:IsA("RemoteEvent") then
+	notifyEvent.OnClientEvent:Connect(function(kind, toastKey)
+		if toastKey == "toast.pallet_full" then
+			local now = os.clock()
+			globalPalletFullUntil = now + CONFIG.PalletFullCooldown
+			for k, p in pairs(buyPending) do
+				if p and (now - p.sentAt) <= 6.0 then
+					itemPalletBlockUntil[k] = now + CONFIG.PalletFullCooldown
+				end
+				buyPending[k] = nil
+			end
+		end
+	end)
+end
+
+-- ==========================================
+-- PEMBACA STOK ("Stok X/22", "Memiliki <angka>", ANGKA MURNI, ATTRIBUTE)
+-- ==========================================
+local function parseStockFromText(rawText)
+	local txt = tostring(rawText or "")
+	local lower = string.lower(txt)
+
+	local stokRatio = string.match(lower, "stok%s*(%d+)%s*/%s*(%d+)")
+	if stokRatio then
+		return tonumber(stokRatio)
+	end
+
+	local memilikiNum = string.match(lower, "memiliki%s*(%d+)")
+	if memilikiNum then
+		return tonumber(memilikiNum)
+	end
+
+	local curRatio = string.match(txt, "(%d+)%s*/%s*(%d+)")
+	if curRatio then
+		return tonumber(curRatio)
+	end
+
+	local onlyNum = string.match(txt, "^%s*(%d+)%s*$")
+	if onlyNum then
+		return tonumber(onlyNum)
+	end
+
+	return nil
+end
+
+local function isCardPalletFull(container)
+	if not container then return false end
+	for _, d in ipairs(container:GetDescendants()) do
+		if d:IsA("TextLabel") or d:IsA("TextButton") then
+			local lower = string.lower(tostring(d.Text))
+			if string.find(lower, "palet penuh", 1, true) or string.find(lower, "pallet full", 1, true) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function extractStockFromContainer(container)
+	if not container then return nil end
+
+	for attrName, attrVal in pairs(container:GetAttributes()) do
+		local lower = string.lower(tostring(attrName))
+		if (string.find(lower, "stock", 1, true) or string.find(lower, "stok", 1, true) or string.find(lower, "qty", 1, true) or string.find(lower, "count", 1, true) or string.find(lower, "memiliki", 1, true))
+			and typeof(attrVal) == "number" then
+			return attrVal
+		end
+	end
+
+	if container:IsA("TextLabel") or container:IsA("TextButton") then
+		local val = parseStockFromText(container.Text)
+		if val ~= nil then return val end
+	end
+
+	for _, d in ipairs(container:GetDescendants()) do
+		if d:IsA("TextLabel") or d:IsA("TextButton") then
+			local val = parseStockFromText(d.Text)
+			if val ~= nil then
+				return val
+			end
+		end
+	end
+
+	return nil
+end
+
+local function containerMatchesEntry(container, entry)
+	local lowerName = string.lower(tostring(container.Name))
+	if entry.cardName and lowerName == string.lower(entry.cardName) then
+		return true
+	end
+
+	for _, nAlias in ipairs(entry.nameAliases or {}) do
+		if lowerName == string.lower(nAlias) then
+			return true
+		end
+	end
+
+	for _, d in ipairs(container:GetDescendants()) do
+		if d:IsA("TextLabel") or d:IsA("TextButton") then
+			local lowerTxt = string.lower(tostring(d.Text))
+			for _, tMatch in ipairs(entry.textMatchers or {}) do
+				if string.find(lowerTxt, string.lower(tMatch), 1, true) then
+					return true
+				end
+			end
+		end
+	end
+
+	return false
+end
+
+local function getItemStock(entry)
+	local now = os.clock()
+	for _, root in ipairs({ playerGui, workspace }) do
+		for _, obj in ipairs(root:GetDescendants()) do
+			if obj:IsA("GuiObject") and containerMatchesEntry(obj, entry) then
+				if isCardPalletFull(obj) then
+					itemPalletBlockUntil[entry.key] = now + CONFIG.PalletFullCooldown
+				end
+
+				local val = extractStockFromContainer(obj)
+				if val ~= nil then
+					return val
+				end
+
+				if obj.Parent then
+					local siblingVal = extractStockFromContainer(obj.Parent)
+					if siblingVal ~= nil then
+						return siblingVal
+					end
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
+local function sendSingleOrder(entry)
+	if entry.mode == "box" then
+		shopAction:FireServer("box", entry.id)
+		return true
+	elseif entry.mode == "buy" then
+		shopAction:FireServer("buy", entry.id)
+		return true
+	elseif entry.mode == "sate" then
+		if satePrep and satePrep:IsA("RemoteEvent") then
+			pcall(function()
+				satePrep:FireServer("cook", "sate")
+			end)
+		end
+		shopAction:FireServer("buy", "sate")
+		return true
+	end
+	return false
+end
+
+-- ==========================================
+-- UTILITAS INTERAKSI (TANPA TELEPORT)
+-- ==========================================
+local function triggerPromptSafe(prompt)
+	if not prompt or not prompt:IsA("ProximityPrompt") or not prompt.Enabled then
+		return false
+	end
+
+	if typeof(fireproximityprompt) == "function" then
+		local ok = pcall(fireproximityprompt, prompt)
+		if ok then return true end
+	end
+
+	local okFallback = pcall(function()
+		prompt:InputHoldBegin()
+		task.wait(math.max(prompt.HoldDuration, 0.05))
+		prompt:InputHoldEnd()
+	end)
+	return okFallback
+end
+
+local function findPromptsByKeywords(keywords)
+	local result = {}
+	for _, obj in ipairs(workspace:GetDescendants()) do
+		if obj:IsA("ProximityPrompt") and obj.Enabled then
+			local act = string.lower(tostring(obj.ActionText))
+			local objTxt = string.lower(tostring(obj.ObjectText))
+			for _, kw in ipairs(keywords) do
+				if string.find(act, kw, 1, true) or string.find(objTxt, kw, 1, true) then
+					table.insert(result, obj)
+					break
+				end
+			end
+		end
+	end
+	return result
+end
+
+local function findAvailableUnitIds()
+	local ids = {}
+	local seen = {}
+
+	local function scan(root)
+		if not root then return end
+		for _, obj in ipairs(root:GetDescendants()) do
+			if obj:IsA("GuiObject") and not obj.Visible then
+				continue
+			end
+
+			local fromName = string.match(tostring(obj.Name), "(unit%-[%w%-_]+)")
+			if fromName and not seen[fromName] then
+				seen[fromName] = true
+				table.insert(ids, fromName)
+			end
+
+			for _, val in pairs(obj:GetAttributes()) do
+				local fromAttr = string.match(tostring(val), "(unit%-[%w%-_]+)")
+				if fromAttr and not seen[fromAttr] then
+					seen[fromAttr] = true
+					table.insert(ids, fromAttr)
+				end
+			end
+		end
+	end
+
+	scan(workspace)
+	scan(playerGui)
+	return ids
+end
+
+local function findSpecialOrders()
+	local orders = {}
+	local seen = {}
+
+	local function scan(root)
+		if not root then return end
+		for _, obj in ipairs(root:GetDescendants()) do
+			local spId = string.match(tostring(obj.Name), "(sp%-[%w%-_]+)")
+			if not spId then
+				for _, val in pairs(obj:GetAttributes()) do
+					local m = string.match(tostring(val), "(sp%-[%w%-_]+)")
+					if m then
+						spId = m
+						break
+					end
+				end
+			end
+
+			if spId and not seen[spId] then
+				seen[spId] = true
+				local container = obj:IsA("GuiObject") and obj or obj.Parent
+				local ready = false
+
+				if container then
+					for _, d in ipairs(container:GetDescendants()) do
+						if d:IsA("TextLabel") or d:IsA("TextButton") then
+							local txt = string.lower(tostring(d.Text))
+							if string.find(txt, "antar", 1, true)
+								or string.find(txt, "deliver", 1, true)
+								or string.find(txt, "layani pelanggan", 1, true)
+								or string.find(txt, "siap", 1, true)
+								or string.find(txt, "ready", 1, true) then
+								ready = true
+							end
+						end
+					end
+					for attrName, attrVal in pairs(container:GetAttributes()) do
+						local aName = string.lower(tostring(attrName))
+						if (string.find(aName, "ready", 1, true) or string.find(aName, "available", 1, true))
+							and attrVal == true then
+							ready = true
+						end
+					end
+				end
+
+				table.insert(orders, {
+					id = spId,
+					readyToDeliver = ready,
+				})
+			end
+		end
+	end
+
+	scan(playerGui)
+	scan(workspace)
+	return orders
+end
+
+-- ==========================================
+-- UI KONTROL
+-- ==========================================
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "WarungKostMapSyncedGui"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = playerGui
+
+local toggleMenuBtn = Instance.new("TextButton")
+toggleMenuBtn.Size = UDim2.fromOffset(132, 30)
+toggleMenuBtn.Position = UDim2.new(0, 14, 0.5, -185)
+toggleMenuBtn.BackgroundColor3 = Color3.fromRGB(32, 32, 42)
+toggleMenuBtn.Font = Enum.Font.GothamBold
+toggleMenuBtn.TextSize = 11
+toggleMenuBtn.TextColor3 = Color3.new(1, 1, 1)
+toggleMenuBtn.Text = "MENU: TUTUP"
+toggleMenuBtn.Parent = screenGui
+Instance.new("UICorner", toggleMenuBtn).CornerRadius = UDim.new(0, 6)
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.fromOffset(258, 318)
+mainFrame.Position = UDim2.new(0, 14, 0.5, -150)
+mainFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
+mainFrame.BorderSizePixel = 0
+mainFrame.Active = true
+mainFrame.Draggable = true
+mainFrame.Visible = true
+mainFrame.Parent = screenGui
+Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 8)
+
+local header = Instance.new("TextLabel")
+header.Size = UDim2.new(1, -16, 0, 22)
+header.Position = UDim2.fromOffset(8, 6)
+header.BackgroundTransparency = 1
+header.Font = Enum.Font.GothamBold
+header.TextSize = 11
+header.TextXAlignment = Enum.TextXAlignment.Left
+header.TextColor3 = Color3.new(1, 1, 1)
+header.Text = "WARUNG & KOST (PAS 15 + KOST PENUH)"
+header.Parent = mainFrame
+
+local modeBadge = Instance.new("TextLabel")
+modeBadge.Size = UDim2.new(1, -16, 0, 24)
+modeBadge.Position = UDim2.fromOffset(8, 32)
+modeBadge.BackgroundColor3 = Color3.fromRGB(40, 40, 52)
+modeBadge.Font = Enum.Font.GothamSemibold
+modeBadge.TextSize = 10
+modeBadge.TextColor3 = Color3.fromRGB(235, 245, 235)
+modeBadge.Text = "Stok: 0 -> Pas 15 | Kost: Klaim Saat Penuh"
+modeBadge.Parent = mainFrame
+Instance.new("UICorner", modeBadge).CornerRadius = UDim.new(0, 6)
+
+local startAllBtn = Instance.new("TextButton")
+startAllBtn.Size = UDim2.new(0.5, -12, 0, 26)
+startAllBtn.Position = UDim2.fromOffset(8, 62)
+startAllBtn.BackgroundColor3 = Color3.fromRGB(34, 130, 64)
+startAllBtn.Font = Enum.Font.GothamBold
+startAllBtn.TextSize = 11
+startAllBtn.TextColor3 = Color3.new(1, 1, 1)
+startAllBtn.Text = "START ALL"
+startAllBtn.Parent = mainFrame
+Instance.new("UICorner", startAllBtn).CornerRadius = UDim.new(0, 6)
+
+local stopAllBtn = Instance.new("TextButton")
+stopAllBtn.Size = UDim2.new(0.5, -12, 0, 26)
+stopAllBtn.Position = UDim2.new(0.5, 4, 0, 62)
+stopAllBtn.BackgroundColor3 = Color3.fromRGB(145, 42, 42)
+stopAllBtn.Font = Enum.Font.GothamBold
+stopAllBtn.TextSize = 11
+stopAllBtn.TextColor3 = Color3.new(1, 1, 1)
+stopAllBtn.Text = "STOP ALL"
+stopAllBtn.Parent = mainFrame
+Instance.new("UICorner", stopAllBtn).CornerRadius = UDim.new(0, 6)
+
+local featureButtons = {}
+
+local function createFeatureToggle(key, label, yPos)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, -16, 0, 28)
+	btn.Position = UDim2.fromOffset(8, yPos)
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 11
+	btn.TextColor3 = Color3.new(1, 1, 1)
+	btn.Parent = mainFrame
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+
+	featureButtons[key] = { btn = btn, label = label }
+
+	btn.MouseButton1Click:Connect(function()
+		STATES[key] = not STATES[key]
+		if key == "AutoBuy" and not STATES[key] then
+			table.clear(buyPending)
+		end
+		refreshUI()
+	end)
+end
+
+createFeatureToggle("AutoBuy", "Auto Buy (0 -> Pas 15)", 95)
+createFeatureToggle("AutoRefill", "Auto Refill Rak", 128)
+createFeatureToggle("AutoSpecialCustomer", "Auto Special Customer", 161)
+createFeatureToggle("AutoDelivery", "Auto Delivery (No TP)", 194)
+createFeatureToggle("AutoKost", "Auto Claim Kost (Penuh)", 227)
+
+local infoLabel = Instance.new("TextLabel")
+infoLabel.Size = UDim2.new(1, -16, 0, 48)
+infoLabel.Position = UDim2.fromOffset(8, 262)
+infoLabel.BackgroundTransparency = 1
+infoLabel.Font = Enum.Font.Gotham
+infoLabel.TextSize = 10
+infoLabel.TextWrapped = true
+infoLabel.TextXAlignment = Enum.TextXAlignment.Left
+infoLabel.TextYAlignment = Enum.TextYAlignment.Top
+infoLabel.TextColor3 = Color3.fromRGB(185, 185, 200)
+infoLabel.Parent = mainFrame
+
+function refreshUI()
+	for key, entry in pairs(featureButtons) do
+		if STATES[key] then
+			entry.btn.Text = entry.label .. ": ON"
+			entry.btn.BackgroundColor3 = Color3.fromRGB(38, 150, 72)
+		else
+			entry.btn.Text = entry.label .. ": OFF"
+			entry.btn.BackgroundColor3 = Color3.fromRGB(165, 45, 45)
+		end
+	end
+	toggleMenuBtn.Text = mainFrame.Visible and "MENU: TUTUP" or "MENU: BUKA"
+end
+
+task.spawn(function()
+	while true do
+		task.wait(0.5)
+		local remPallet = math.max(0, math.ceil(globalPalletFullUntil - os.clock()))
+		local kostStatus = isKostFullNow() and "PENUH (Siap Klaim)" or "Belum Penuh"
+		if remPallet > 0 then
+			infoLabel.Text = string.format("Palet penuh (%ds) | Kost: %s", remPallet, kostStatus)
+		elseif kostState.lastRequestProduct then
+			infoLabel.Text = string.format("Kost: %s | Req R%s: %s", kostStatus, tostring(kostState.lastRequestRoom or "?"), tostring(kostState.lastRequestProduct))
+		else
+			infoLabel.Text = string.format("0 -> Pas 15 | Kost: %s", kostStatus)
+		end
+	end
+end)
+
+toggleMenuBtn.MouseButton1Click:Connect(function()
+	mainFrame.Visible = not mainFrame.Visible
+	refreshUI()
+end)
+
+startAllBtn.MouseButton1Click:Connect(function()
+	for key in pairs(STATES) do
+		STATES[key] = true
+	end
+	refreshUI()
+end)
+
+stopAllBtn.MouseButton1Click:Connect(function()
+	for key in pairs(STATES) do
+		STATES[key] = false
+	end
+	table.clear(buyPending)
+	refreshUI()
+end)
+
+-- ==========================================
+-- LOOP 1: AUTO BUY (BELI SAAT STOK 0 & STOP PAS DI 15)
+-- ==========================================
+task.spawn(function()
+	while true do
+		task.wait(CONFIG.BuyInterval)
+		if STATES.AutoBuy then
+			local now = os.clock()
+			if now < globalPalletFullUntil then
+				continue
+			end
+
+			for _, entry in ipairs(STOCK_TARGETS) do
+				if not STATES.AutoBuy then break end
+				now = os.clock()
+				if now < globalPalletFullUntil then break end
+				if itemPalletBlockUntil[entry.key] and now < itemPalletBlockUntil[entry.key] then
+					continue
+				end
+
+				local curStock = getItemStock(entry)
+				local pending = buyPending[entry.key]
+
+				if pending then
+					if (curStock ~= nil and curStock ~= pending.stockBefore) or (now - pending.sentAt) >= CONFIG.BuyPendingTimeout then
+						buyPending[entry.key] = nil
+						pending = nil
+					end
+				end
+
+				if curStock ~= nil and curStock >= CONFIG.TargetStock then
+					buyPending[entry.key] = nil
+					continue
+				end
+
+				local canStartFromEmpty = (curStock ~= nil and curStock <= CONFIG.EmptyThreshold)
+				local continuingTo15 = (curStock ~= nil and curStock > CONFIG.EmptyThreshold and curStock < CONFIG.TargetStock and pending == nil)
+
+				if not pending and (canStartFromEmpty or continuingTo15) then
+					buyPending[entry.key] = {
+						stockBefore = curStock or 0,
+						sentAt = now,
+					}
+					sendSingleOrder(entry)
+					task.wait(0.35)
+				end
+			end
+		end
+	end
+end)
+
+-- ==========================================
+-- LOOP 2: AUTO REFILL DINAMIS
+-- ==========================================
+task.spawn(function()
+	while true do
+		task.wait(CONFIG.RefillInterval)
+		if STATES.AutoRefill then
+			local unitIds = findAvailableUnitIds()
+			local now = os.clock()
+			for _, unitId in ipairs(unitIds) do
+				if not STATES.AutoRefill then break end
+				local lastSent = refillCooldowns[unitId]
+				if not lastSent or (now - lastSent) >= CONFIG.RefillCooldown then
+					refillCooldowns[unitId] = now
+					playerAction:FireServer("putAway", unitId)
+					task.wait(0.3)
+				end
+			end
+		end
+	end
+end)
+
+-- ==========================================
+-- LOOP 3: AUTO SPECIAL CUSTOMER (ACCEPT -> DELIVER)
+-- ==========================================
+task.spawn(function()
+	while true do
+		task.wait(CONFIG.SpecialInterval)
+		if STATES.AutoSpecialCustomer then
+			local orders = findSpecialOrders()
+			local now = os.clock()
+			for _, order in ipairs(orders) do
+				if not STATES.AutoSpecialCustomer then break end
+				local orderId = order.id
+				local state = specialOrders[orderId]
+				if not state then
+					state = { accepted = false, lastAccept = 0, lastDeliver = 0 }
+					specialOrders[orderId] = state
+				end
+
+				if not state.accepted and (now - state.lastAccept) >= CONFIG.SpecialAcceptCooldown then
+					state.lastAccept = now
+					state.accepted = true
+					playerAction:FireServer("special", "accept", orderId)
+					task.wait(0.4)
+				end
+
+				if state.accepted and order.readyToDeliver and (now - state.lastDeliver) >= CONFIG.SpecialDeliverCooldown then
+					state.lastDeliver = now
+					playerAction:FireServer("special", "deliver", orderId)
+					task.wait(0.4)
+				end
+			end
+		end
+	end
+end)
+
+-- ==========================================
+-- LOOP 4: AUTO CLAIM KOST (HANYA SAAT SUDAH PENUH, TANPA TELEPORT)
+-- ==========================================
+task.spawn(function()
+	while true do
+		task.wait(CONFIG.KostInterval)
+		if STATES.AutoKost then
+			local now = os.clock()
+			if isKostFullNow() and (now - lastKostClaim) >= CONFIG.KostCooldown then
+				local triggered = false
+				local prompts = findPromptsByKeywords({ "ambil uang sewa", "uang sewa", "sewa", "klaim", "ambil" })
+				for _, prompt in ipairs(prompts) do
+					if not STATES.AutoKost then break end
+					if triggerPromptSafe(prompt) then
+						lastKostClaim = os.clock()
+						kostState.isFull = false
+						triggered = true
+						break
+					end
+				end
+
+				if not triggered then
+					if juraganAction and juraganAction:IsA("RemoteEvent") then
+						pcall(function()
+							juraganAction:FireServer("collect")
+						end)
+						lastKostClaim = os.clock()
+					elseif kosAction and kosAction:IsA("RemoteEvent") then
+						pcall(function()
+							kosAction:FireServer("collect")
+						end)
+						lastKostClaim = os.clock()
+					end
+				end
+			end
+		end
+	end
+end)
+
+-- ==========================================
+-- LOOP 5: AUTO DELIVERY (TANPA TELEPORT)
+-- ==========================================
+task.spawn(function()
+	while true do
+		task.wait(CONFIG.DeliveryInterval)
+		if STATES.AutoDelivery then
+			local now = os.clock()
+			if (now - lastDeliverySent) >= CONFIG.DeliveryCooldown then
+				local prompts = findPromptsByKeywords({ "antar", "deliver", "kirim", "layani pelanggan" })
+				for _, prompt in ipairs(prompts) do
+					if not STATES.AutoDelivery then break end
+					if triggerPromptSafe(prompt) then
+						lastDeliverySent = os.clock()
+						break
+					end
+				end
+			end
+		end
+	end
+end)
+
+refreshUI()
