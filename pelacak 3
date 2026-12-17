@@ -1,0 +1,233 @@
+-- Tracker + Auto-Copy Otomatis (Tanpa perlu screenshot atau klik salin berulang)
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+local AUTO_COPY = true
+local PAUSED = false
+local HIDE_WISH = true
+local MAX_LINES = 80
+
+local logBuffer = {}
+
+-- Deteksi fungsi clipboard yang tersedia di lingkungan client
+local copyFn = nil
+if typeof(setclipboard) == "function" then
+	copyFn = setclipboard
+elseif typeof(toclipboard) == "function" then
+	copyFn = toclipboard
+end
+
+local function fmt(val, depth)
+	depth = depth or 0
+	if depth > 4 then return "{...}" end
+	local t = typeof(val)
+	if t == "string" then
+		return string.format("%q", val)
+	elseif t == "table" then
+		local parts = {}
+		local n = 0
+		for k, v in pairs(val) do
+			n += 1
+			if n > 20 then
+				table.insert(parts, "...more")
+				break
+			end
+			table.insert(parts, tostring(k) .. "=" .. fmt(v, depth + 1))
+		end
+		return "{" .. table.concat(parts, ", ") .. "}"
+	elseif t == "Instance" then
+		return string.format("%s [%s]", val.Name, val.ClassName)
+	else
+		return tostring(val)
+	end
+end
+
+local function fmtArgs(...)
+	local a = table.pack(...)
+	local out = {}
+	for i = 1, a.n do
+		table.insert(out, fmt(a[i]))
+	end
+	return table.concat(out, ", ")
+end
+
+-- UI cadangan (TextBox otomatis terupdate jika clipboard tidak didukung)
+local sg = Instance.new("ScreenGui")
+sg.Name = "AutoCopyTrackerGui"
+sg.ResetOnSpawn = false
+sg.Parent = playerGui
+
+local panel = Instance.new("Frame")
+panel.Size = UDim2.fromOffset(240, 125)
+panel.Position = UDim2.new(1, -254, 0, 14)
+panel.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+panel.BorderSizePixel = 0
+panel.Active = true
+panel.Draggable = true
+panel.Parent = sg
+Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 7)
+
+local autoCopyBtn = Instance.new("TextButton")
+autoCopyBtn.Size = UDim2.new(1, -12, 0, 25)
+autoCopyBtn.Position = UDim2.fromOffset(6, 6)
+autoCopyBtn.BackgroundColor3 = Color3.fromRGB(38, 145, 72)
+autoCopyBtn.Font = Enum.Font.GothamBold
+autoCopyBtn.TextSize = 11
+autoCopyBtn.TextColor3 = Color3.new(1, 1, 1)
+autoCopyBtn.Text = "AUTO SALIN: ON"
+autoCopyBtn.Parent = panel
+Instance.new("UICorner", autoCopyBtn).CornerRadius = UDim.new(0, 5)
+
+local pauseBtn = Instance.new("TextButton")
+pauseBtn.Size = UDim2.new(0.5, -9, 0, 24)
+pauseBtn.Position = UDim2.fromOffset(6, 35)
+pauseBtn.BackgroundColor3 = Color3.fromRGB(50, 50, 62)
+pauseBtn.Font = Enum.Font.GothamBold
+pauseBtn.TextSize = 10
+pauseBtn.TextColor3 = Color3.new(1, 1, 1)
+pauseBtn.Text = "PAUSE"
+pauseBtn.Parent = panel
+Instance.new("UICorner", pauseBtn).CornerRadius = UDim.new(0, 5)
+
+local wishBtn = Instance.new("TextButton")
+wishBtn.Size = UDim2.new(0.5, -9, 0, 24)
+wishBtn.Position = UDim2.new(0.5, 3, 0, 35)
+wishBtn.BackgroundColor3 = Color3.fromRGB(50, 50, 62)
+wishBtn.Font = Enum.Font.GothamBold
+wishBtn.TextSize = 10
+wishBtn.TextColor3 = Color3.new(1, 1, 1)
+wishBtn.Text = "WISH: HIDE"
+wishBtn.Parent = panel
+Instance.new("UICorner", wishBtn).CornerRadius = UDim.new(0, 5)
+
+-- TextBox fallback agar teks tetap bisa disorot/disalin manual jika setclipboard tidak ada
+local fallbackBox = Instance.new("TextBox")
+fallbackBox.Size = UDim2.new(1, -12, 0, 52)
+fallbackBox.Position = UDim2.fromOffset(6, 65)
+fallbackBox.BackgroundColor3 = Color3.fromRGB(14, 14, 18)
+fallbackBox.TextColor3 = Color3.fromRGB(220, 235, 220)
+fallbackBox.Font = Enum.Font.Code
+fallbackBox.TextSize = 9
+fallbackBox.TextXAlignment = Enum.TextXAlignment.Left
+fallbackBox.TextYAlignment = Enum.TextYAlignment.Top
+fallbackBox.TextWrapped = true
+fallbackBox.ClearTextOnFocus = false
+fallbackBox.MultiLine = true
+fallbackBox.Text = copyFn and "Auto-salin aktif ke clipboard." or "setclipboard tidak ada; salin dari kotak ini."
+fallbackBox.Parent = panel
+Instance.new("UICorner", fallbackBox).CornerRadius = UDim.new(0, 5)
+
+local function syncClipboard()
+	local combined = table.concat(logBuffer, "\n")
+	fallbackBox.Text = combined
+	if AUTO_COPY and copyFn then
+		pcall(copyFn, combined)
+	end
+end
+
+local function pushLog(tag, msg)
+	if PAUSED then return end
+	local line = string.format("[%s] %s", tag, msg)
+	print(line)
+	table.insert(logBuffer, line)
+	if #logBuffer > MAX_LINES then
+		table.remove(logBuffer, 1)
+	end
+	syncClipboard()
+end
+
+-- Hook RemoteEvent (RECV)
+local hookedEvent = {}
+local function hookEvent(obj)
+	if obj:IsA("RemoteEvent") and not hookedEvent[obj] then
+		hookedEvent[obj] = true
+		obj.OnClientEvent:Connect(function(...)
+			local s = fmtArgs(...)
+			if HIDE_WISH and string.find(s, '"wish"', 1, true) then return end
+			pushLog("RECV <- " .. obj.Name, s)
+		end)
+	end
+end
+for _, d in ipairs(game:GetDescendants()) do hookEvent(d) end
+game.DescendantAdded:Connect(hookEvent)
+
+-- Hook :FireServer / :InvokeServer (SEND)
+if typeof(hookmetamethod) == "function" and typeof(getnamecallmethod) == "function" then
+	local oldNamecall
+	oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+		local method = getnamecallmethod()
+		if not PAUSED and (method == "FireServer" or method == "InvokeServer") and typeof(self) == "Instance" then
+			local argsStr = fmtArgs(...)
+			local isWish = HIDE_WISH and self.Name == "PlayerAction" and string.find(argsStr, '"wish"', 1, true)
+			if not isWish then
+				pushLog("SEND -> " .. self.Name, string.format(":%s(%s)", method, argsStr))
+			end
+		end
+		return oldNamecall(self, ...)
+	end)
+end
+
+-- Hook ProximityPrompt & ClickDetector
+ProximityPromptService.PromptTriggered:Connect(function(prompt, plr)
+	if plr == player then
+		pushLog("PROMPT", string.format("Text=%q Action=%q | %s", prompt.ObjectText, prompt.ActionText, prompt.Parent and prompt.Parent.Name or "nil"))
+	end
+end)
+
+local hookedClick = {}
+local function hookClick(cd)
+	if cd:IsA("ClickDetector") and not hookedClick[cd] then
+		hookedClick[cd] = true
+		cd.MouseClick:Connect(function()
+			pushLog("CLICK3D", cd.Parent and cd.Parent:GetFullName() or "nil")
+		end)
+	end
+end
+for _, d in ipairs(workspace:GetDescendants()) do hookClick(d) end
+workspace.DescendantAdded:Connect(hookClick)
+
+-- Hook klik tombol UI (dengan konteks ancestor)
+local hookedBtn = {}
+local function watchBtn(obj)
+	if (obj:IsA("TextButton") or obj:IsA("ImageButton")) and not hookedBtn[obj] then
+		if obj:FindFirstAncestor("AutoCopyTrackerGui") then return end
+		hookedBtn[obj] = true
+		obj.MouseButton1Click:Connect(function()
+			local anc = {}
+			local cur = obj.Parent
+			local depth = 0
+			while cur and cur ~= game and depth < 5 do
+				depth += 1
+				table.insert(anc, cur.Name)
+				cur = cur.Parent
+			end
+			pushLog("BTN", string.format("Name=%q Text=%q | Anc=[%s]", obj.Name, obj:IsA("TextButton") and obj.Text or "", table.concat(anc, " <- ")))
+		end)
+	end
+end
+for _, d in ipairs(playerGui:GetDescendants()) do watchBtn(d) end
+playerGui.DescendantAdded:Connect(watchBtn)
+
+-- Kontrol tombol panel
+autoCopyBtn.MouseButton1Click:Connect(function()
+	AUTO_COPY = not AUTO_COPY
+	autoCopyBtn.Text = AUTO_COPY and "AUTO SALIN: ON" or "AUTO SALIN: OFF"
+	autoCopyBtn.BackgroundColor3 = AUTO_COPY and Color3.fromRGB(38, 145, 72) or Color3.fromRGB(145, 45, 45)
+	if AUTO_COPY then syncClipboard() end
+end)
+
+pauseBtn.MouseButton1Click:Connect(function()
+	PAUSED = not PAUSED
+	pauseBtn.Text = PAUSED and "RESUME" or "PAUSE"
+end)
+
+wishBtn.MouseButton1Click:Connect(function()
+	HIDE_WISH = not HIDE_WISH
+	wishBtn.Text = HIDE_WISH and "WISH: SHOW" or "WISH: HIDE"
+end)
+
+pushLog("AUTO-COPY TRACKER", "Siap. Setiap log otomatis disalin tanpa screenshot.")
