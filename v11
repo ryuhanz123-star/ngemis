@@ -1,0 +1,1144 @@
+-- Warung & Kost Controller + Deteksi Log Gagal + Pengaturan Barang & Kost di Menu
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local remotes = ReplicatedStorage:WaitForChild("Remotes")
+
+local shopAction = remotes:WaitForChild("ShopAction")
+local playerAction = remotes:WaitForChild("PlayerAction")
+local juraganEvent = remotes:FindFirstChild("JuraganEvent")
+local juraganAction = remotes:FindFirstChild("JuraganAction")
+local kosAction = remotes:FindFirstChild("KosAction")
+local notifyEvent = remotes:FindFirstChild("Notify")
+local satePrep = remotes:FindFirstChild("SatePrep")
+
+-- ==========================================
+-- KONFIGURASI
+-- ==========================================
+local CONFIG = {
+	EmptyThreshold = 0,
+	TargetStock = 15, -- Batas stok maksimal yang ingin dicapai
+	DefaultBatchQty = 15, -- Jumlah beli sekaligus saat stok mencapai 0 (bisa diubah per barang di menu)
+	MinBatchQty = 1,
+	MaxBatchQty = 22,
+
+	BuyInterval = 1.0,
+	BuyPendingTimeout = 4.5,
+	PalletFullCooldown = 12.0,
+
+	RefillInterval = 1.4,
+	RefillCooldown = 3.5,
+
+	KostInterval = 2.0,
+	KostCooldown = 8.0,
+
+	DeliveryInterval = 2.0,
+	DeliveryCooldown = 4.0,
+
+	SpecialInterval = 1.5,
+	SpecialAcceptCooldown = 5.0,
+	SpecialDeliverCooldown = 3.0,
+
+	MaxDiagLines = 140,
+}
+
+local STATES = {
+	AutoBuy = false,
+	AutoRefill = false,
+	AutoSpecialCustomer = false,
+	AutoDelivery = false,
+	AutoKost = false,
+	KostRequireFull = true, -- true = hanya saat PENUH, false = coba klaim saat interval aktif
+}
+
+local STOCK_TARGETS = {
+	-- 8 item box warung
+	{ key = "box_air", mode = "box", id = "air", cardName = "Box_air", label = "Air Mineral", batchQty = CONFIG.DefaultBatchQty, nameAliases = { "box_air", "air", "rak_air" }, textMatchers = { "air mineral" } },
+	{ key = "box_jajan", mode = "box", id = "jajan", cardName = "Box_jajan", label = "Keripik / Jajan", batchQty = CONFIG.DefaultBatchQty, nameAliases = { "box_jajan", "jajan", "rak_jajan" }, textMatchers = { "jajan", "keripik" } },
+	{ key = "box_mie", mode = "box", id = "mie", cardName = "Box_mie", label = "Mi Instan", batchQty = CONFIG.DefaultBatchQty, nameAliases = { "box_mie", "mie", "rak_mie" }, textMatchers = { "mi instan", "mie" } },
+	{ key = "box_sabun", mode = "box", id = "sabun", cardName = "Box_sabun", label = "Sabun & Sampo", batchQty = CONFIG.DefaultBatchQty, nameAliases = { "box_sabun", "sabun", "rak_sabun" }, textMatchers = { "sabun" } },
+	{ key = "box_dingin", mode = "box", id = "dingin", cardName = "Box_dingin", label = "Minuman Dingin", batchQty = CONFIG.DefaultBatchQty, nameAliases = { "box_dingin", "dingin", "rak_dingin" }, textMatchers = { "minuman dingin", "dingin" } },
+	{ key = "box_kopi", mode = "box", id = "kopi", cardName = "Box_kopi", label = "Kopi Sachet", batchQty = CONFIG.DefaultBatchQty, nameAliases = { "box_kopi", "kopi", "rak_kopi" }, textMatchers = { "kopi" } },
+	{ key = "box_telur", mode = "box", id = "telur", cardName = "Box_telur", label = "Telur", batchQty = CONFIG.DefaultBatchQty, nameAliases = { "box_telur", "telur", "rak_telur" }, textMatchers = { "telur" } },
+	{ key = "box_beras", mode = "box", id = "beras", cardName = "Box_beras", label = "Beras", batchQty = CONFIG.DefaultBatchQty, nameAliases = { "box_beras", "beras", "rak_beras" }, textMatchers = { "beras" } },
+
+	-- Teh biasa, teh lemon, teh susu
+	{ key = "buy_teh", mode = "buy", id = "teh", cardName = "teh", label = "Teh Biasa", batchQty = CONFIG.DefaultBatchQty, nameAliases = { "teh", "teh_biasa", "tehbiasa", "teko" }, textMatchers = { "teh & gula", "teh biasa", "es teh" } },
+	{ key = "buy_lemon", mode = "buy", id = "lemon", cardName = "lemon", label = "Teh Lemon", batchQty = CONFIG.DefaultBatchQty, nameAliases = { "lemon", "teh_lemon", "tehlemon" }, textMatchers = { "lemon", "teh lemon" } },
+	{ key = "buy_susu", mode = "buy", id = "susu", cardName = "susu", label = "Teh Susu", batchQty = CONFIG.DefaultBatchQty, nameAliases = { "susu", "teh_susu", "tehsusu", "susu_kental" }, textMatchers = { "susu kental", "susu", "teh susu" } },
+
+	-- Sate
+	{ key = "sate", mode = "sate", id = "sate", cardName = "daging", label = "Daging Sate", batchQty = CONFIG.DefaultBatchQty, nameAliases = { "sate", "daging", "daging_sate", "panggangan" }, textMatchers = { "daging sate", "sate", "bakar sate" } },
+}
+
+-- ==========================================
+-- DETEKSI LOG GAGAL / PERINGATAN
+-- ==========================================
+local diagLines = {}
+local lastDiagByKey = {}
+
+local function copyDiagSafe(text)
+	local fn = setclipboard or toclipboard or set_clipboard or (Clipboard and Clipboard.set)
+	if typeof(fn) == "function" then
+		pcall(fn, text)
+		return true
+	end
+	return false
+end
+
+local diagBoxRef = nil
+local diagStatusRef = nil
+
+local function pushDiag(level, dedupKey, msg)
+	local now = os.clock()
+	if dedupKey and lastDiagByKey[dedupKey] and (now - lastDiagByKey[dedupKey]) < 3.0 then
+		return
+	end
+	if dedupKey then
+		lastDiagByKey[dedupKey] = now
+	end
+
+	local ts = os.date("%H:%M:%S")
+	local line = string.format("[%s][%s] %s", ts, level, msg)
+	table.insert(diagLines, line)
+	while #diagLines > CONFIG.MaxDiagLines do
+		table.remove(diagLines, 1)
+	end
+
+	local full = table.concat(diagLines, "\n")
+	if diagBoxRef then
+		diagBoxRef.Text = full
+	end
+	if diagStatusRef then
+		diagStatusRef.Text = string.format("Log: %d baris | Terakhir: [%s]", #diagLines, level)
+	end
+	if level == "FAIL" or level == "WARN" then
+		copyDiagSafe(full)
+	end
+end
+
+-- ==========================================
+-- STATE & KOST / STOK
+-- ==========================================
+local buyPending = {}
+local itemPalletBlockUntil = {}
+local globalPalletFullUntil = 0
+local refillCooldowns = {}
+local specialOrders = {}
+local lastKostClaim = 0
+local lastDeliverySent = 0
+
+local kostState = {
+	hasCheckData = false,
+	isFull = false,
+	net = 0,
+	lastRequestRoom = nil,
+	lastRequestProduct = nil,
+}
+
+local function getRentBoxSubtitle()
+	local warungHud = playerGui:FindFirstChild("WarungHud")
+	if warungHud then
+		local sub = warungHud:FindFirstChild("TasksDock")
+			and warungHud.TasksDock:FindFirstChild("TasksPanel")
+			and warungHud.TasksDock.TasksPanel:FindFirstChild("Body")
+			and warungHud.TasksDock.TasksPanel.Body:FindFirstChild("RentBox")
+			and warungHud.TasksDock.TasksPanel.Body.RentBox:FindFirstChild("Subtitle")
+		if sub and (sub:IsA("TextLabel") or sub:IsA("TextButton")) then
+			return tostring(sub.Text)
+		end
+	end
+	return ""
+end
+
+local function isKostFullNow()
+	local rentSub = string.lower(getRentBoxSubtitle())
+	if string.find(rentSub, "penuh", 1, true) or string.find(rentSub, "full", 1, true) then
+		return true
+	end
+
+	for _, root in ipairs({ playerGui, workspace }) do
+		for _, obj in ipairs(root:GetDescendants()) do
+			if obj:IsA("TextLabel") or obj:IsA("TextButton") then
+				local txt = string.lower(tostring(obj.Text))
+				if string.find(txt, "penuh", 1, true) or string.find(txt, "full", 1, true) then
+					local anc = obj:FindFirstAncestorWhichIsA("ScreenGui")
+					if anc and (string.find(string.lower(anc.Name), "warung", 1, true) or string.find(string.lower(anc.Name), "kos", 1, true) or string.find(string.lower(anc.Name), "kost", 1, true) or string.find(string.lower(anc.Name), "juragan", 1, true)) then
+						return true
+					end
+				end
+			end
+
+			for attrName, attrVal in pairs(obj:GetAttributes()) do
+				local lowerAttr = string.lower(tostring(attrName))
+				if (string.find(lowerAttr, "full", 1, true) or string.find(lowerAttr, "penuh", 1, true)) and attrVal == true then
+					return true
+				end
+			end
+		end
+	end
+
+	return kostState.hasCheckData and kostState.isFull
+end
+
+if juraganEvent and juraganEvent:IsA("RemoteEvent") then
+	juraganEvent.OnClientEvent:Connect(function(mode, payload)
+		if mode == "check" and typeof(payload) == "table" then
+			kostState.hasCheckData = true
+			kostState.net = tonumber(payload.net) or 0
+			if payload.full == true or payload.isFull == true or payload.maxed == true then
+				kostState.isFull = true
+			end
+		elseif mode == "request" and typeof(payload) == "table" then
+			kostState.lastRequestRoom = payload.room
+			kostState.lastRequestProduct = payload.product
+		elseif mode == "collected" or mode == "claimed" or mode == "collect" then
+			kostState.isFull = false
+			kostState.net = 0
+			lastKostClaim = os.clock()
+			pushDiag("OK", "kost_claimed", "Uang sewa kost berhasil diklaim")
+		end
+	end)
+else
+	pushDiag("WARN", "no_juragan_event", "Remote JuraganEvent tidak ditemukan")
+end
+
+if notifyEvent and notifyEvent:IsA("RemoteEvent") then
+	notifyEvent.OnClientEvent:Connect(function(kind, toastKey)
+		if toastKey == "toast.pallet_full" then
+			local now = os.clock()
+			globalPalletFullUntil = now + CONFIG.PalletFullCooldown
+			for k, p in pairs(buyPending) do
+				if p and (now - p.sentAt) <= 6.0 then
+					itemPalletBlockUntil[k] = now + CONFIG.PalletFullCooldown
+				end
+				buyPending[k] = nil
+			end
+			pushDiag("WARN", "pallet_full", string.format("Palet penuh! Auto Buy dijeda %.0fs", CONFIG.PalletFullCooldown))
+		end
+	end)
+end
+
+-- ==========================================
+-- PEMBACA STOK
+-- ==========================================
+local function parseStockFromText(rawText)
+	local txt = tostring(rawText or "")
+	local lower = string.lower(txt)
+
+	local stokRatio = string.match(lower, "stok%s*(%d+)%s*/%s*(%d+)")
+	if stokRatio then return tonumber(stokRatio) end
+
+	local memilikiNum = string.match(lower, "memiliki%s*(%d+)")
+	if memilikiNum then return tonumber(memilikiNum) end
+
+	local curRatio = string.match(txt, "(%d+)%s*/%s*(%d+)")
+	if curRatio then return tonumber(curRatio) end
+
+	local onlyNum = string.match(txt, "^%s*(%d+)%s*$")
+	if onlyNum then return tonumber(onlyNum) end
+
+	return nil
+end
+
+local function isCardPalletFull(container)
+	if not container then return false end
+	for _, d in ipairs(container:GetDescendants()) do
+		if d:IsA("TextLabel") or d:IsA("TextButton") then
+			local lower = string.lower(tostring(d.Text))
+			if string.find(lower, "palet penuh", 1, true) or string.find(lower, "pallet full", 1, true) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function extractStockFromContainer(container)
+	if not container then return nil end
+
+	for attrName, attrVal in pairs(container:GetAttributes()) do
+		local lower = string.lower(tostring(attrName))
+		if (string.find(lower, "stock", 1, true) or string.find(lower, "stok", 1, true) or string.find(lower, "qty", 1, true) or string.find(lower, "count", 1, true) or string.find(lower, "memiliki", 1, true))
+			and typeof(attrVal) == "number" then
+			return attrVal
+		end
+	end
+
+	if container:IsA("TextLabel") or container:IsA("TextButton") then
+		local val = parseStockFromText(container.Text)
+		if val ~= nil then return val end
+	end
+
+	for _, d in ipairs(container:GetDescendants()) do
+		if d:IsA("TextLabel") or d:IsA("TextButton") then
+			local val = parseStockFromText(d.Text)
+			if val ~= nil then return val end
+		end
+	end
+
+	return nil
+end
+
+local function containerMatchesEntry(container, entry)
+	local lowerName = string.lower(tostring(container.Name))
+	if entry.cardName and lowerName == string.lower(entry.cardName) then
+		return true
+	end
+	for _, nAlias in ipairs(entry.nameAliases or {}) do
+		if lowerName == string.lower(nAlias) then
+			return true
+		end
+	end
+	for _, d in ipairs(container:GetDescendants()) do
+		if d:IsA("TextLabel") or d:IsA("TextButton") then
+			local lowerTxt = string.lower(tostring(d.Text))
+			for _, tMatch in ipairs(entry.textMatchers or {}) do
+				if string.find(lowerTxt, string.lower(tMatch), 1, true) then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function getItemStock(entry)
+	local now = os.clock()
+	for _, root in ipairs({ playerGui, workspace }) do
+		for _, obj in ipairs(root:GetDescendants()) do
+			if obj:IsA("GuiObject") and containerMatchesEntry(obj, entry) then
+				if isCardPalletFull(obj) then
+					itemPalletBlockUntil[entry.key] = now + CONFIG.PalletFullCooldown
+				end
+
+				local val = extractStockFromContainer(obj)
+				if val ~= nil then return val end
+
+				if obj.Parent then
+					local siblingVal = extractStockFromContainer(obj.Parent)
+					if siblingVal ~= nil then return siblingVal end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function sendBatchOrder(entry, qtyToSend)
+	local sent = 0
+	for _ = 1, qtyToSend do
+		local ok, err = pcall(function()
+			if entry.mode == "box" then
+				shopAction:FireServer("box", entry.id)
+			elseif entry.mode == "buy" then
+				shopAction:FireServer("buy", entry.id)
+			elseif entry.mode == "sate" then
+				if satePrep and satePrep:IsA("RemoteEvent") then
+					pcall(function()
+						satePrep:FireServer("cook", "sate")
+					end)
+				end
+				shopAction:FireServer("buy", "sate")
+			end
+		end)
+		if ok then
+			sent += 1
+		else
+			pushDiag("FAIL", "send_" .. entry.key, string.format("Gagal kirim order %s: %s", entry.label, tostring(err)))
+			break
+		end
+		task.wait(0.12)
+	end
+	return sent > 0, sent
+end
+
+-- ==========================================
+-- UTILITAS PROMPT & UNIT
+-- ==========================================
+local function triggerPromptSafe(prompt)
+	if not prompt or not prompt:IsA("ProximityPrompt") or not prompt.Enabled then
+		return false, "Prompt nil / nonaktif"
+	end
+
+	if typeof(fireproximityprompt) == "function" then
+		local ok, err = pcall(fireproximityprompt, prompt)
+		if ok then return true, nil end
+		return false, tostring(err)
+	end
+
+	local okFallback, errFallback = pcall(function()
+		prompt:InputHoldBegin()
+		task.wait(math.max(prompt.HoldDuration, 0.05))
+		prompt:InputHoldEnd()
+	end)
+	return okFallback, errFallback and tostring(errFallback) or nil
+end
+
+local function findPromptsByKeywords(keywords)
+	local result = {}
+	for _, obj in ipairs(workspace:GetDescendants()) do
+		if obj:IsA("ProximityPrompt") and obj.Enabled then
+			local act = string.lower(tostring(obj.ActionText))
+			local objTxt = string.lower(tostring(obj.ObjectText))
+			for _, kw in ipairs(keywords) do
+				if string.find(act, kw, 1, true) or string.find(objTxt, kw, 1, true) then
+					table.insert(result, obj)
+					break
+				end
+			end
+		end
+	end
+	return result
+end
+
+local function findAvailableUnitIds()
+	local ids = {}
+	local seen = {}
+	local function scan(root)
+		if not root then return end
+		for _, obj in ipairs(root:GetDescendants()) do
+			if obj:IsA("GuiObject") and not obj.Visible then continue end
+			local fromName = string.match(tostring(obj.Name), "(unit%-[%w%-_]+)")
+			if fromName and not seen[fromName] then
+				seen[fromName] = true
+				table.insert(ids, fromName)
+			end
+			for _, val in pairs(obj:GetAttributes()) do
+				local fromAttr = string.match(tostring(val), "(unit%-[%w%-_]+)")
+				if fromAttr and not seen[fromAttr] then
+					seen[fromAttr] = true
+					table.insert(ids, fromAttr)
+				end
+			end
+		end
+	end
+	scan(workspace)
+	scan(playerGui)
+	return ids
+end
+
+local function findSpecialOrders()
+	local orders = {}
+	local seen = {}
+	local function scan(root)
+		if not root then return end
+		for _, obj in ipairs(root:GetDescendants()) do
+			local spId = string.match(tostring(obj.Name), "(sp%-[%w%-_]+)")
+			if not spId then
+				for _, val in pairs(obj:GetAttributes()) do
+					local m = string.match(tostring(val), "(sp%-[%w%-_]+)")
+					if m then spId = m break end
+				end
+			end
+			if spId and not seen[spId] then
+				seen[spId] = true
+				local container = obj:IsA("GuiObject") and obj or obj.Parent
+				local ready = false
+				if container then
+					for _, d in ipairs(container:GetDescendants()) do
+						if d:IsA("TextLabel") or d:IsA("TextButton") then
+							local txt = string.lower(tostring(d.Text))
+							if string.find(txt, "antar", 1, true) or string.find(txt, "deliver", 1, true) or string.find(txt, "layani pelanggan", 1, true) or string.find(txt, "siap", 1, true) or string.find(txt, "ready", 1, true) then
+								ready = true
+							end
+						end
+					end
+				end
+				table.insert(orders, { id = spId, readyToDeliver = ready })
+			end
+		end
+	end
+	scan(playerGui)
+	scan(workspace)
+	return orders
+end
+
+-- ==========================================
+-- UI MENU KONTROL + NAMA BARANG + JUMLAH BELI SAAT 0 + ATUR KOST + LOG GAGAL
+-- ==========================================
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "WarungKostControlMenuGui"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = playerGui
+
+local toggleMenuBtn = Instance.new("TextButton")
+toggleMenuBtn.Size = UDim2.fromOffset(136, 28)
+toggleMenuBtn.Position = UDim2.new(0, 12, 0, 96)
+toggleMenuBtn.BackgroundColor3 = Color3.fromRGB(30, 30, 42)
+toggleMenuBtn.Font = Enum.Font.GothamBold
+toggleMenuBtn.TextSize = 11
+toggleMenuBtn.TextColor3 = Color3.new(1, 1, 1)
+toggleMenuBtn.Text = "MENU: TUTUP"
+toggleMenuBtn.Parent = screenGui
+Instance.new("UICorner", toggleMenuBtn).CornerRadius = UDim.new(0, 6)
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.fromOffset(292, 420)
+mainFrame.Position = UDim2.new(0, 12, 0, 130)
+mainFrame.BackgroundColor3 = Color3.fromRGB(18, 18, 24)
+mainFrame.BorderSizePixel = 0
+mainFrame.Active = true
+mainFrame.Draggable = true
+mainFrame.Visible = true
+mainFrame.Parent = screenGui
+Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 8)
+
+local header = Instance.new("TextLabel")
+header.Size = UDim2.new(1, -16, 0, 20)
+header.Position = UDim2.fromOffset(8, 6)
+header.BackgroundTransparency = 1
+header.Font = Enum.Font.GothamBold
+header.TextSize = 11
+header.TextXAlignment = Enum.TextXAlignment.Left
+header.TextColor3 = Color3.new(1, 1, 1)
+header.Text = "WARUNG & KOST CONTROLLER"
+header.Parent = mainFrame
+
+local startAllBtn = Instance.new("TextButton")
+startAllBtn.Size = UDim2.new(0.5, -10, 0, 24)
+startAllBtn.Position = UDim2.fromOffset(8, 28)
+startAllBtn.BackgroundColor3 = Color3.fromRGB(34, 130, 64)
+startAllBtn.Font = Enum.Font.GothamBold
+startAllBtn.TextSize = 10
+startAllBtn.TextColor3 = Color3.new(1, 1, 1)
+startAllBtn.Text = "START ALL"
+startAllBtn.Parent = mainFrame
+Instance.new("UICorner", startAllBtn).CornerRadius = UDim.new(0, 5)
+
+local stopAllBtn = Instance.new("TextButton")
+stopAllBtn.Size = UDim2.new(0.5, -10, 0, 24)
+stopAllBtn.Position = UDim2.new(0.5, 2, 0, 28)
+stopAllBtn.BackgroundColor3 = Color3.fromRGB(145, 42, 42)
+stopAllBtn.Font = Enum.Font.GothamBold
+stopAllBtn.TextSize = 10
+stopAllBtn.TextColor3 = Color3.new(1, 1, 1)
+stopAllBtn.Text = "STOP ALL"
+stopAllBtn.Parent = mainFrame
+Instance.new("UICorner", stopAllBtn).CornerRadius = UDim.new(0, 5)
+
+-- Tab Switcher: UTAMA | BARANG (0->BELI) | LOG GAGAL
+local tabMainBtn = Instance.new("TextButton")
+tabMainBtn.Size = UDim2.new(0.34, -6, 0, 22)
+tabMainBtn.Position = UDim2.fromOffset(8, 56)
+tabMainBtn.Font = Enum.Font.GothamBold
+tabMainBtn.TextSize = 9
+tabMainBtn.TextColor3 = Color3.new(1, 1, 1)
+tabMainBtn.Text = "UTAMA & KOST"
+tabMainBtn.Parent = mainFrame
+Instance.new("UICorner", tabMainBtn).CornerRadius = UDim.new(0, 5)
+
+local tabItemsBtn = Instance.new("TextButton")
+tabItemsBtn.Size = UDim2.new(0.33, -6, 0, 22)
+tabItemsBtn.Position = UDim2.new(0.34, 2, 0, 56)
+tabItemsBtn.Font = Enum.Font.GothamBold
+tabItemsBtn.TextSize = 9
+tabItemsBtn.TextColor3 = Color3.new(1, 1, 1)
+tabItemsBtn.Text = "BARANG (0->X)"
+tabItemsBtn.Parent = mainFrame
+Instance.new("UICorner", tabItemsBtn).CornerRadius = UDim.new(0, 5)
+
+local tabLogBtn = Instance.new("TextButton")
+tabLogBtn.Size = UDim2.new(0.33, -6, 0, 22)
+tabLogBtn.Position = UDim2.new(0.67, 2, 0, 56)
+tabLogBtn.Font = Enum.Font.GothamBold
+tabLogBtn.TextSize = 9
+tabLogBtn.TextColor3 = Color3.new(1, 1, 1)
+tabLogBtn.Text = "LOG GAGAL"
+tabLogBtn.Parent = mainFrame
+Instance.new("UICorner", tabLogBtn).CornerRadius = UDim.new(0, 5)
+
+-- PAGE 1: UTAMA & PENGATURAN KOST
+local pageMain = Instance.new("Frame")
+pageMain.Size = UDim2.new(1, -16, 1, -86)
+pageMain.Position = UDim2.fromOffset(8, 82)
+pageMain.BackgroundTransparency = 1
+pageMain.Visible = true
+pageMain.Parent = mainFrame
+
+local featureButtons = {}
+local function makeToggle(parent, key, label, y)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(1, 0, 0, 26)
+	b.Position = UDim2.fromOffset(0, y)
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 10
+	b.TextColor3 = Color3.new(1, 1, 1)
+	b.Parent = parent
+	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
+	featureButtons[key] = { btn = b, label = label }
+	b.MouseButton1Click:Connect(function()
+		STATES[key] = not STATES[key]
+		if key == "AutoBuy" and not STATES[key] then table.clear(buyPending) end
+		refreshUI()
+	end)
+end
+
+makeToggle(pageMain, "AutoBuy", "Auto Buy (Saat 0 -> Maks 15)", 0)
+makeToggle(pageMain, "AutoRefill", "Auto Refill Rak", 30)
+makeToggle(pageMain, "AutoSpecialCustomer", "Auto Special Customer", 60)
+makeToggle(pageMain, "AutoDelivery", "Auto Delivery (No TP)", 90)
+makeToggle(pageMain, "AutoKost", "Auto Claim Kost (No TP)", 120)
+
+-- Kontrol Kost khusus di menu: Mode Penuh/Coba + Cooldown
+local kostModeBtn = Instance.new("TextButton")
+kostModeBtn.Size = UDim2.new(1, 0, 0, 26)
+kostModeBtn.Position = UDim2.fromOffset(0, 152)
+kostModeBtn.BackgroundColor3 = Color3.fromRGB(65, 55, 115)
+kostModeBtn.Font = Enum.Font.GothamBold
+kostModeBtn.TextSize = 10
+kostModeBtn.TextColor3 = Color3.new(1, 1, 1)
+kostModeBtn.Parent = pageMain
+Instance.new("UICorner", kostModeBtn).CornerRadius = UDim.new(0, 5)
+
+local kostCdLabel = Instance.new("TextLabel")
+kostCdLabel.Size = UDim2.new(0.52, 0, 0, 24)
+kostCdLabel.Position = UDim2.fromOffset(0, 182)
+kostCdLabel.BackgroundColor3 = Color3.fromRGB(28, 28, 36)
+kostCdLabel.Font = Enum.Font.GothamSemibold
+kostCdLabel.TextSize = 10
+kostCdLabel.TextColor3 = Color3.fromRGB(225, 225, 235)
+kostCdLabel.Parent = pageMain
+Instance.new("UICorner", kostCdLabel).CornerRadius = UDim.new(0, 5)
+
+local kostCdMinus = Instance.new("TextButton")
+kostCdMinus.Size = UDim2.new(0.22, -2, 0, 24)
+kostCdMinus.Position = UDim2.new(0.53, 0, 0, 182)
+kostCdMinus.BackgroundColor3 = Color3.fromRGB(90, 45, 45)
+kostCdMinus.Font = Enum.Font.GothamBold
+kostCdMinus.TextSize = 11
+kostCdMinus.TextColor3 = Color3.new(1, 1, 1)
+kostCdMinus.Text = "-2s"
+kostCdMinus.Parent = pageMain
+Instance.new("UICorner", kostCdMinus).CornerRadius = UDim.new(0, 5)
+
+local kostCdPlus = Instance.new("TextButton")
+kostCdPlus.Size = UDim2.new(0.24, 0, 0, 24)
+kostCdPlus.Position = UDim2.new(0.76, 0, 0, 182)
+kostCdPlus.BackgroundColor3 = Color3.fromRGB(45, 95, 60)
+kostCdPlus.Font = Enum.Font.GothamBold
+kostCdPlus.TextSize = 11
+kostCdPlus.TextColor3 = Color3.new(1, 1, 1)
+kostCdPlus.Text = "+2s"
+kostCdPlus.Parent = pageMain
+Instance.new("UICorner", kostCdPlus).CornerRadius = UDim.new(0, 5)
+
+local infoLabel = Instance.new("TextLabel")
+infoLabel.Size = UDim2.new(1, 0, 0, 114)
+infoLabel.Position = UDim2.fromOffset(0, 212)
+infoLabel.BackgroundColor3 = Color3.fromRGB(13, 13, 18)
+infoLabel.Font = Enum.Font.Code
+infoLabel.TextSize = 9
+infoLabel.TextWrapped = true
+infoLabel.TextXAlignment = Enum.TextXAlignment.Left
+infoLabel.TextYAlignment = Enum.TextYAlignment.Top
+infoLabel.TextColor3 = Color3.fromRGB(190, 235, 200)
+infoLabel.Text = "Siap."
+infoLabel.Parent = pageMain
+Instance.new("UICorner", infoLabel).CornerRadius = UDim.new(0, 5)
+
+-- PAGE 2: NAMA BARANG + JUMLAH BELI SAAT STOK 0
+local pageItems = Instance.new("ScrollingFrame")
+pageItems.Size = UDim2.new(1, 0, 1, 0)
+pageItems.Position = UDim2.fromOffset(8, 82)
+pageItems.BackgroundTransparency = 1
+pageItems.ScrollBarThickness = 4
+pageItems.CanvasSize = UDim2.new(0, 0, 0, #STOCK_TARGETS * 34 + 34)
+pageItems.Visible = false
+pageItems.Parent = mainFrame
+
+local setAll15Btn = Instance.new("TextButton")
+setAll15Btn.Size = UDim2.new(1, -6, 0, 24)
+setAll15Btn.Position = UDim2.fromOffset(0, 0)
+setAll15Btn.BackgroundColor3 = Color3.fromRGB(55, 85, 135)
+setAll15Btn.Font = Enum.Font.GothamBold
+setAll15Btn.TextSize = 10
+setAll15Btn.TextColor3 = Color3.new(1, 1, 1)
+setAll15Btn.Text = "SET SEMUA BELI SAAT 0 = 15"
+setAll15Btn.Parent = pageItems
+Instance.new("UICorner", setAll15Btn).CornerRadius = UDim.new(0, 5)
+
+local itemQtyLabels = {}
+for idx, entry in ipairs(STOCK_TARGETS) do
+	local y = 28 + (idx - 1) * 33
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, -6, 0, 29)
+	row.Position = UDim2.fromOffset(0, y)
+	row.BackgroundColor3 = Color3.fromRGB(26, 26, 34)
+	row.BorderSizePixel = 0
+	row.Parent = pageItems
+	Instance.new("UICorner", row).CornerRadius = UDim.new(0, 5)
+
+	local nameLbl = Instance.new("TextLabel")
+	nameLbl.Size = UDim2.new(0.52, -4, 1, 0)
+	nameLbl.Position = UDim2.fromOffset(6, 0)
+	nameLbl.BackgroundTransparency = 1
+	nameLbl.Font = Enum.Font.GothamSemibold
+	nameLbl.TextSize = 10
+	nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+	nameLbl.TextColor3 = Color3.new(1, 1, 1)
+	nameLbl.Text = entry.label
+	nameLbl.Parent = row
+
+	local minusBtn = Instance.new("TextButton")
+	minusBtn.Size = UDim2.fromOffset(22, 21)
+	minusBtn.Position = UDim2.new(0.54, 0, 0.5, -10)
+	minusBtn.BackgroundColor3 = Color3.fromRGB(115, 45, 45)
+	minusBtn.Font = Enum.Font.GothamBold
+	minusBtn.TextSize = 11
+	minusBtn.TextColor3 = Color3.new(1, 1, 1)
+	minusBtn.Text = "-"
+	minusBtn.Parent = row
+	Instance.new("UICorner", minusBtn).CornerRadius = UDim.new(0, 4)
+
+	local qtyLbl = Instance.new("TextLabel")
+	qtyLbl.Size = UDim2.fromOffset(36, 21)
+	qtyLbl.Position = UDim2.new(0.54, 24, 0.5, -10)
+	qtyLbl.BackgroundColor3 = Color3.fromRGB(15, 15, 20)
+	qtyLbl.Font = Enum.Font.GothamBold
+	qtyLbl.TextSize = 10
+	qtyLbl.TextColor3 = Color3.fromRGB(165, 240, 185)
+	qtyLbl.Text = "0->" .. tostring(entry.batchQty)
+	qtyLbl.Parent = row
+	Instance.new("UICorner", qtyLbl).CornerRadius = UDim.new(0, 4)
+	itemQtyLabels[entry.key] = qtyLbl
+
+	local plusBtn = Instance.new("TextButton")
+	plusBtn.Size = UDim2.fromOffset(22, 21)
+	plusBtn.Position = UDim2.new(0.54, 62, 0.5, -10)
+	plusBtn.BackgroundColor3 = Color3.fromRGB(42, 115, 62)
+	plusBtn.Font = Enum.Font.GothamBold
+	plusBtn.TextSize = 11
+	plusBtn.TextColor3 = Color3.new(1, 1, 1)
+	plusBtn.Text = "+"
+	plusBtn.Parent = row
+	Instance.new("UICorner", plusBtn).CornerRadius = UDim.new(0, 4)
+
+	minusBtn.MouseButton1Click:Connect(function()
+		entry.batchQty = math.max(CONFIG.MinBatchQty, entry.batchQty - 1)
+		qtyLbl.Text = "0->" .. tostring(entry.batchQty)
+	end)
+
+	plusBtn.MouseButton1Click:Connect(function()
+		entry.batchQty = math.min(CONFIG.MaxBatchQty, entry.batchQty + 1)
+		qtyLbl.Text = "0->" .. tostring(entry.batchQty)
+	end)
+end
+
+setAll15Btn.MouseButton1Click:Connect(function()
+	for _, entry in ipairs(STOCK_TARGETS) do
+		entry.batchQty = CONFIG.TargetStock
+		if itemQtyLabels[entry.key] then
+			itemQtyLabels[entry.key].Text = "0->" .. tostring(entry.batchQty)
+		end
+	end
+end)
+
+-- PAGE 3: LOG GAGAL / DETEKSI MASALAH
+local pageLog = Instance.new("Frame")
+pageLog.Size = UDim2.new(1, -16, 1, -86)
+pageLog.Position = UDim2.fromOffset(8, 82)
+pageLog.BackgroundTransparency = 1
+pageLog.Visible = false
+pageLog.Parent = mainFrame
+
+local copyDiagBtn = Instance.new("TextButton")
+copyDiagBtn.Size = UDim2.new(0.5, -3, 0, 24)
+copyDiagBtn.Position = UDim2.fromOffset(0, 0)
+copyDiagBtn.BackgroundColor3 = Color3.fromRGB(45, 95, 165)
+copyDiagBtn.Font = Enum.Font.GothamBold
+copyDiagBtn.TextSize = 10
+copyDiagBtn.TextColor3 = Color3.new(1, 1, 1)
+copyDiagBtn.Text = "SALIN LOG"
+copyDiagBtn.Parent = pageLog
+Instance.new("UICorner", copyDiagBtn).CornerRadius = UDim.new(0, 5)
+
+local clearDiagBtn = Instance.new("TextButton")
+clearDiagBtn.Size = UDim2.new(0.5, -3, 0, 24)
+clearDiagBtn.Position = UDim2.new(0.5, 3, 0, 0)
+clearDiagBtn.BackgroundColor3 = Color3.fromRGB(135, 42, 42)
+clearDiagBtn.Font = Enum.Font.GothamBold
+clearDiagBtn.TextSize = 10
+clearDiagBtn.TextColor3 = Color3.new(1, 1, 1)
+clearDiagBtn.Text = "HAPUS LOG"
+clearDiagBtn.Parent = pageLog
+Instance.new("UICorner", clearDiagBtn).CornerRadius = UDim.new(0, 5)
+
+local diagStatus = Instance.new("TextLabel")
+diagStatus.Size = UDim2.new(1, 0, 0, 16)
+diagStatus.Position = UDim2.fromOffset(0, 28)
+diagStatus.BackgroundTransparency = 1
+diagStatus.Font = Enum.Font.GothamSemibold
+diagStatus.TextSize = 9
+diagStatus.TextXAlignment = Enum.TextXAlignment.Left
+diagStatus.TextColor3 = Color3.fromRGB(245, 195, 110)
+diagStatus.Text = "Log deteksi aktif"
+diagStatus.Parent = pageLog
+diagStatusRef = diagStatus
+
+local diagBox = Instance.new("TextBox")
+diagBox.Size = UDim2.new(1, 0, 1, -48)
+diagBox.Position = UDim2.fromOffset(0, 46)
+diagBox.BackgroundColor3 = Color3.fromRGB(11, 11, 15)
+diagBox.ClearTextOnFocus = false
+diagBox.MultiLine = true
+diagBox.TextEditable = false
+diagBox.TextXAlignment = Enum.TextXAlignment.Left
+diagBox.TextYAlignment = Enum.TextYAlignment.Top
+diagBox.TextWrapped = true
+diagBox.Font = Enum.Font.Code
+diagBox.TextSize = 9
+diagBox.TextColor3 = Color3.fromRGB(255, 210, 165)
+diagBox.Text = ""
+diagBox.Parent = pageLog
+Instance.new("UICorner", diagBox).CornerRadius = UDim.new(0, 5)
+diagBoxRef = diagBox
+
+local activeTab = "main"
+local function setActiveTab(tabName)
+	activeTab = tabName
+	pageMain.Visible = (tabName == "main")
+	pageItems.Visible = (tabName == "items")
+	pageLog.Visible = (tabName == "log")
+
+	tabMainBtn.BackgroundColor3 = (tabName == "main") and Color3.fromRGB(45, 110, 155) or Color3.fromRGB(32, 32, 42)
+	tabItemsBtn.BackgroundColor3 = (tabName == "items") and Color3.fromRGB(45, 110, 155) or Color3.fromRGB(32, 32, 42)
+	tabLogBtn.BackgroundColor3 = (tabName == "log") and Color3.fromRGB(145, 75, 35) or Color3.fromRGB(32, 32, 42)
+end
+
+function refreshUI()
+	for key, entry in pairs(featureButtons) do
+		if STATES[key] then
+			entry.btn.Text = entry.label .. ": ON"
+			entry.btn.BackgroundColor3 = Color3.fromRGB(38, 150, 72)
+		else
+			entry.btn.Text = entry.label .. ": OFF"
+			entry.btn.BackgroundColor3 = Color3.fromRGB(165, 45, 45)
+		end
+	end
+	kostModeBtn.Text = STATES.KostRequireFull
+		and "Mode Sewa: HANYA SAAT PENUH"
+		or "Mode Sewa: COBA KLAIM (NON-PENUH)"
+	kostCdLabel.Text = string.format("CD Sewa: %.0fs", CONFIG.KostCooldown)
+	toggleMenuBtn.Text = mainFrame.Visible and "MENU: TUTUP" or "MENU: BUKA"
+end
+
+kostModeBtn.MouseButton1Click:Connect(function()
+	STATES.KostRequireFull = not STATES.KostRequireFull
+	refreshUI()
+end)
+
+kostCdMinus.MouseButton1Click:Connect(function()
+	CONFIG.KostCooldown = math.max(2, CONFIG.KostCooldown - 2)
+	refreshUI()
+end)
+
+kostCdPlus.MouseButton1Click:Connect(function()
+	CONFIG.KostCooldown = math.min(60, CONFIG.KostCooldown + 2)
+	refreshUI()
+end)
+
+copyDiagBtn.MouseButton1Click:Connect(function()
+	local ok = copyDiagSafe(table.concat(diagLines, "\n"))
+	diagStatus.Text = ok and "Log gagal disalin ke clipboard!" or "Klik teks log lalu salin manual"
+end)
+
+clearDiagBtn.MouseButton1Click:Connect(function()
+	table.clear(diagLines)
+	table.clear(lastDiagByKey)
+	diagBox.Text = ""
+	diagStatus.Text = "Log dibersihkan"
+end)
+
+tabMainBtn.MouseButton1Click:Connect(function() setActiveTab("main") end)
+tabItemsBtn.MouseButton1Click:Connect(function() setActiveTab("items") end)
+tabLogBtn.MouseButton1Click:Connect(function() setActiveTab("log") end)
+
+toggleMenuBtn.MouseButton1Click:Connect(function()
+	mainFrame.Visible = not mainFrame.Visible
+	refreshUI()
+end)
+
+startAllBtn.MouseButton1Click:Connect(function()
+	for k, v in pairs(STATES) do
+		if typeof(v) == "boolean" and k ~= "KostRequireFull" then
+			STATES[k] = true
+		end
+	end
+	refreshUI()
+end)
+
+stopAllBtn.MouseButton1Click:Connect(function()
+	for k, v in pairs(STATES) do
+		if typeof(v) == "boolean" and k ~= "KostRequireFull" then
+			STATES[k] = false
+		end
+	end
+	table.clear(buyPending)
+	refreshUI()
+end)
+
+-- ==========================================
+-- LOOP 1: AUTO BUY (BELI SAAT STOK 0 SESUAI JUMLAH DI MENU, MAKS 15)
+-- ==========================================
+task.spawn(function()
+	while true do
+		task.wait(CONFIG.BuyInterval)
+		if STATES.AutoBuy then
+			local now = os.clock()
+			if now < globalPalletFullUntil then
+				pushDiag("WARN", "buy_pause_pallet", string.format("AutoBuy menunggu palet penuh (sisa %.1fs)", globalPalletFullUntil - now))
+				continue
+			end
+
+			for _, entry in ipairs(STOCK_TARGETS) do
+				if not STATES.AutoBuy then break end
+				now = os.clock()
+				if now < globalPalletFullUntil then break end
+				if itemPalletBlockUntil[entry.key] and now < itemPalletBlockUntil[entry.key] then
+					continue
+				end
+
+				local curStock = getItemStock(entry)
+				local pending = buyPending[entry.key]
+
+				if pending then
+					if (curStock ~= nil and curStock ~= pending.stockBefore) or (now - pending.sentAt) >= CONFIG.BuyPendingTimeout then
+						if curStock == pending.stockBefore then
+							pushDiag("WARN", "buy_no_change_" .. entry.key, string.format("Stok %s tidak berubah setelah beli (tetap %s)", entry.label, tostring(curStock)))
+						end
+						buyPending[entry.key] = nil
+						pending = nil
+					end
+				end
+
+				if curStock == nil then
+					pushDiag("FAIL", "stock_nil_" .. entry.key, string.format("Stok UI %s (%s) tidak terbaca (nil)", entry.label, entry.cardName))
+					continue
+				end
+
+				if curStock >= CONFIG.TargetStock then
+					buyPending[entry.key] = nil
+					continue
+				end
+
+				local canStartFromEmpty = (curStock <= CONFIG.EmptyThreshold)
+				local continuingToMax = (curStock > CONFIG.EmptyThreshold and curStock < CONFIG.TargetStock and pending == nil)
+
+				if not pending and (canStartFromEmpty or continuingToMax) then
+					local desiredQty = canStartFromEmpty and math.min(entry.batchQty, CONFIG.TargetStock - curStock) or 1
+					buyPending[entry.key] = {
+						stockBefore = curStock,
+						sentAt = now,
+					}
+					local okSent, sentCount = sendBatchOrder(entry, desiredQty)
+					if not okSent then
+						buyPending[entry.key] = nil
+						pushDiag("FAIL", "buy_fail_" .. entry.key, string.format("Order %s gagal dikirim", entry.label))
+					elseif sentCount < desiredQty then
+						pushDiag("WARN", "buy_partial_" .. entry.key, string.format("Order %s terkirim %d/%d", entry.label, sentCount, desiredQty))
+					end
+					task.wait(0.35)
+				end
+			end
+		end
+	end
+end)
+
+-- ==========================================
+-- LOOP 2: AUTO REFILL
+-- ==========================================
+task.spawn(function()
+	while true do
+		task.wait(CONFIG.RefillInterval)
+		if STATES.AutoRefill then
+			local unitIds = findAvailableUnitIds()
+			if #unitIds == 0 then
+				pushDiag("WARN", "no_unit_refill", "AutoRefill aktif: tidak ada unit-* terdeteksi di sekitar")
+			else
+				local now = os.clock()
+				for _, unitId in ipairs(unitIds) do
+					if not STATES.AutoRefill then break end
+					local lastSent = refillCooldowns[unitId]
+					if not lastSent or (now - lastSent) >= CONFIG.RefillCooldown then
+						refillCooldowns[unitId] = now
+						local ok, err = pcall(function()
+							playerAction:FireServer("putAway", unitId)
+						end)
+						if not ok then
+							pushDiag("FAIL", "refill_err", "AutoRefill gagal putAway: " .. tostring(err))
+						end
+						task.wait(0.3)
+					end
+				end
+			end
+		end
+	end
+end)
+
+-- ==========================================
+-- LOOP 3: AUTO SPECIAL CUSTOMER
+-- ==========================================
+task.spawn(function()
+	while true do
+		task.wait(CONFIG.SpecialInterval)
+		if STATES.AutoSpecialCustomer then
+			local orders = findSpecialOrders()
+			local now = os.clock()
+			for _, order in ipairs(orders) do
+				if not STATES.AutoSpecialCustomer then break end
+				local orderId = order.id
+				local state = specialOrders[orderId]
+				if not state then
+					state = { accepted = false, lastAccept = 0, lastDeliver = 0 }
+					specialOrders[orderId] = state
+				end
+				if not state.accepted and (now - state.lastAccept) >= CONFIG.SpecialAcceptCooldown then
+					state.lastAccept = now
+					state.accepted = true
+					local ok, err = pcall(function()
+						playerAction:FireServer("special", "accept", orderId)
+					end)
+					if not ok then
+						pushDiag("FAIL", "sp_acc_" .. orderId, "Special accept gagal: " .. tostring(err))
+					end
+					task.wait(0.4)
+				end
+				if state.accepted and order.readyToDeliver and (now - state.lastDeliver) >= CONFIG.SpecialDeliverCooldown then
+					state.lastDeliver = now
+					local ok, err = pcall(function()
+						playerAction:FireServer("special", "deliver", orderId)
+					end)
+					if not ok then
+						pushDiag("FAIL", "sp_del_" .. orderId, "Special deliver gagal: " .. tostring(err))
+					end
+					task.wait(0.4)
+				end
+			end
+		end
+	end
+end)
+
+-- ==========================================
+-- LOOP 4: AUTO CLAIM KOST (NO TP + LOG GAGAL)
+-- ==========================================
+task.spawn(function()
+	while true do
+		task.wait(CONFIG.KostInterval)
+		if STATES.AutoKost then
+			local now = os.clock()
+			local fullNow = isKostFullNow()
+			local allowedByMode = (not STATES.KostRequireFull) or fullNow
+
+			if not allowedByMode then
+				pushDiag("WARN", "kost_not_full", "AutoKost aktif tapi status sewa belum PENUH")
+				continue
+			end
+
+			if (now - lastKostClaim) >= CONFIG.KostCooldown then
+				local triggered = false
+				local lastErr = "Tidak ada prompt sewa aktif di dekat karakter"
+				local prompts = findPromptsByKeywords({ "ambil uang sewa", "uang sewa", "sewa", "klaim", "ambil" })
+
+				for _, prompt in ipairs(prompts) do
+					if not STATES.AutoKost then break end
+					local ok, err = triggerPromptSafe(prompt)
+					if ok then
+						lastKostClaim = os.clock()
+						kostState.isFull = false
+						triggered = true
+						pushDiag("OK", "kost_prompt_ok", "Prompt klaim sewa terpicu: " .. tostring(prompt.ActionText))
+						break
+					else
+						lastErr = tostring(err)
+					end
+				end
+
+				if not triggered then
+					if juraganAction and juraganAction:IsA("RemoteEvent") then
+						local ok, err = pcall(function()
+							juraganAction:FireServer("collect")
+						end)
+						if ok then
+							lastKostClaim = os.clock()
+							triggered = true
+						else
+							lastErr = tostring(err)
+						end
+					elseif kosAction and kosAction:IsA("RemoteEvent") then
+						local ok, err = pcall(function()
+							kosAction:FireServer("collect")
+						end)
+						if ok then
+							lastKostClaim = os.clock()
+							triggered = true
+						else
+							lastErr = tostring(err)
+						end
+					end
+				end
+
+				if not triggered then
+					pushDiag("FAIL", "kost_claim_fail", "Gagal klaim uang sewa: " .. lastErr)
+				end
+			end
+		end
+	end
+end)
+
+-- ==========================================
+-- LOOP 5: AUTO DELIVERY (NO TP + LOG GAGAL)
+-- ==========================================
+task.spawn(function()
+	while true do
+		task.wait(CONFIG.DeliveryInterval)
+		if STATES.AutoDelivery then
+			local now = os.clock()
+			if (now - lastDeliverySent) >= CONFIG.DeliveryCooldown then
+				local prompts = findPromptsByKeywords({ "antar", "deliver", "kirim", "layani pelanggan" })
+				if #prompts == 0 then
+					pushDiag("WARN", "no_delivery_prompt", "AutoDelivery aktif: tidak ada prompt antar/layani di sekitar")
+				else
+					for _, prompt in ipairs(prompts) do
+						if not STATES.AutoDelivery then break end
+						local ok, err = triggerPromptSafe(prompt)
+						if ok then
+							lastDeliverySent = os.clock()
+							break
+						else
+							pushDiag("FAIL", "deliv_prompt_fail", "Prompt delivery gagal: " .. tostring(err))
+						end
+					end
+				end
+			end
+		end
+	end
+end)
+
+-- Status ringkas di tab UTAMA
+task.spawn(function()
+	while true do
+		task.wait(0.5)
+		local remPallet = math.max(0, math.ceil(globalPalletFullUntil - os.clock()))
+		local kostFullTxt = isKostFullNow() and "PENUH" or "Belum Penuh"
+		local failCount = 0
+		for _, l in ipairs(diagLines) do
+			if string.find(l, "[FAIL]", 1, true) or string.find(l, "[WARN]", 1, true) then
+				failCount += 1
+			end
+		end
+		infoLabel.Text = string.format(
+			"Maks Stok: %d\nKost: %s (Mode: %s)\nPalet CD: %ds\nAlert/Gagal: %d (lihat tab LOG GAGAL)",
+			CONFIG.TargetStock,
+			kostFullTxt,
+			STATES.KostRequireFull and "Penuh" or "Coba",
+			remPallet,
+			failCount
+		)
+	end
+end)
+
+setActiveTab("main")
+refreshUI()
