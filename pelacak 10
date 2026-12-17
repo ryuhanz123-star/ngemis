@@ -1,0 +1,206 @@
+-- Feature & Remote Checker (Warung & Kost) - Versi Full Aman
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local remotes = ReplicatedStorage:WaitForChild("Remotes")
+
+local function copySafe(text)
+	local fn = setclipboard or toclipboard or set_clipboard or (Clipboard and Clipboard.set)
+	if typeof(fn) == "function" then
+		pcall(fn, text)
+		return true
+	end
+	return false
+end
+
+local logs = {}
+local function addLog(tag, msg)
+	local line = string.format("[%s][%s] %s", os.date("%H:%M:%S"), tag, msg)
+	table.insert(logs, line)
+	if #logs > 250 then
+		table.remove(logs, 1)
+	end
+	print(line)
+end
+
+-- ==========================================
+-- 1. GUI RINGKAS UNTUK CHECKER
+-- ==========================================
+local existing = playerGui:FindFirstChild("FeatureCheckerGui")
+if existing then existing:Destroy() end
+
+local sg = Instance.new("ScreenGui")
+sg.Name = "FeatureCheckerGui"
+sg.ResetOnSpawn = false
+sg.Parent = playerGui
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.fromOffset(300, 320)
+frame.Position = UDim2.new(0, 12, 0, 120)
+frame.BackgroundColor3 = Color3.fromRGB(18, 18, 24)
+frame.Active = true
+frame.Draggable = true
+frame.Parent = sg
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -16, 0, 22)
+title.Position = UDim2.fromOffset(8, 6)
+title.BackgroundTransparency = 1
+title.Font = Enum.Font.GothamBold
+title.TextSize = 11
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.TextColor3 = Color3.new(1, 1, 1)
+title.Text = "CEK FITUR & REMOTE (READ-ONLY)"
+title.Parent = frame
+
+local function makeBtn(text, x, y, w, h, color)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.fromOffset(w, h)
+	b.Position = UDim2.fromOffset(x, y)
+	b.BackgroundColor3 = color
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 9
+	b.TextColor3 = Color3.new(1, 1, 1)
+	b.Text = text
+	b.Parent = frame
+	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
+	return b
+end
+
+local btnScanUI = makeBtn("1. SCAN STOK & GUDANG", 8, 32, 138, 24, Color3.fromRGB(45, 105, 155))
+local btnScanPrompt = makeBtn("2. SCAN PROMPT", 154, 32, 138, 24, Color3.fromRGB(65, 95, 145))
+local btnScanRemote = makeBtn("3. LIST REMOTES", 8, 60, 138, 24, Color3.fromRGB(95, 75, 145))
+local btnCopy = makeBtn("SALIN SEMUA LOG", 154, 60, 138, 24, Color3.fromRGB(38, 135, 72))
+local btnClear = makeBtn("HAPUS LOG", 8, 88, 284, 22, Color3.fromRGB(145, 48, 48))
+
+local outBox = Instance.new("TextBox")
+outBox.Size = UDim2.new(1, -16, 1, -122)
+outBox.Position = UDim2.fromOffset(8, 114)
+outBox.BackgroundColor3 = Color3.fromRGB(11, 11, 15)
+outBox.ClearTextOnFocus = false
+outBox.MultiLine = true
+outBox.TextEditable = false
+outBox.TextWrapped = true
+outBox.TextXAlignment = Enum.TextXAlignment.Left
+outBox.TextYAlignment = Enum.TextYAlignment.Top
+outBox.Font = Enum.Font.Code
+outBox.TextSize = 9
+outBox.TextColor3 = Color3.fromRGB(205, 240, 210)
+outBox.Text = "Siap. Klik tombol di atas atau klik manual fitur di game untuk merekam remote."
+outBox.Parent = frame
+Instance.new("UICorner", outBox).CornerRadius = UDim.new(0, 5)
+
+local function refreshBox()
+	outBox.Text = table.concat(logs, "\n")
+end
+
+-- ==========================================
+-- 2. TOMBOL 1: SCAN UI STOK & GUDANG
+-- ==========================================
+btnScanUI.MouseButton1Click:Connect(function()
+	local keywords = {
+		"memiliki", "gudang", "pengiriman", "sold", "penuh",
+		"teh & gula", "lemon", "susu kental", "daging sate",
+		"box_air", "box_jajan", "box_mie", "box_sabun",
+		"box_dingin", "box_kopi", "box_telur", "box_beras",
+	}
+	local found = 0
+	for _, d in ipairs(playerGui:GetDescendants()) do
+		if d:IsA("TextLabel") or d:IsA("TextButton") then
+			if d:FindFirstAncestor("FeatureCheckerGui") then continue end
+			local txt = tostring(d.Text or "")
+			local low = string.lower(txt)
+			for _, kw in ipairs(keywords) do
+				if string.find(low, kw, 1, true) then
+					addLog("UI", d:GetFullName() .. " => \"" .. txt .. "\"")
+					found += 1
+					break
+				end
+			end
+		end
+	end
+	addLog("INFO", "Scan UI selesai: " .. found .. " baris cocok.")
+	refreshBox()
+end)
+
+-- ==========================================
+-- 3. TOMBOL 2: SCAN PROXIMITY PROMPT
+-- ==========================================
+btnScanPrompt.MouseButton1Click:Connect(function()
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local found = 0
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("ProximityPrompt") then
+			local dist = "?"
+			if root then
+				local p = d.Parent
+				local pos = nil
+				if p and p:IsA("BasePart") then pos = p.Position
+				elseif p and p:IsA("Attachment") and p.Parent and p.Parent:IsA("BasePart") then pos = p.Parent.WorldPosition
+				elseif p and p:IsA("Model") then pos = p:GetPivot().Position end
+				if pos then dist = string.format("%.1fm", (root.Position - pos).Magnitude) end
+			end
+			addLog("PROMPT", string.format("[%s][%s] Action='%s' Obj='%s' Enabled=%s", dist, d:GetFullName(), tostring(d.ActionText), tostring(d.ObjectText), tostring(d.Enabled)))
+			found += 1
+		end
+	end
+	addLog("INFO", "Scan Prompt selesai: " .. found .. " prompt ditemukan.")
+	refreshBox()
+end)
+
+-- ==========================================
+-- 4. TOMBOL 3: DAFTAR REMOTES
+-- ==========================================
+btnScanRemote.MouseButton1Click:Connect(function()
+	local count = 0
+	for _, r in ipairs(remotes:GetDescendants()) do
+		if r:IsA("RemoteEvent") or r:IsA("RemoteFunction") then
+			addLog("REM", r.ClassName .. " => " .. r:GetFullName())
+			count += 1
+		end
+	end
+	addLog("INFO", "Total remote di ReplicatedStorage.Remotes: " .. count)
+	refreshBox()
+end)
+
+btnCopy.MouseButton1Click:Connect(function()
+	local ok = copySafe(table.concat(logs, "\n"))
+	addLog("INFO", ok and "Log berhasil disalin ke clipboard." or "Salin manual dari kotak teks.")
+	refreshBox()
+end)
+
+btnClear.MouseButton1Click:Connect(function()
+	table.clear(logs)
+	refreshBox()
+end)
+
+-- ==========================================
+-- 5. HOOK OTOMATIS (VERSI AMAN)
+-- ==========================================
+if typeof(hookmetamethod) == "function" and typeof(getnamecallmethod) == "function" then
+	local oldNamecall
+	oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+		local method = getnamecallmethod()
+		if method == "FireServer" or method == "InvokeServer" then
+			if typeof(self) == "Instance" and self:IsDescendantOf(remotes) then
+				local args = { ... }
+				local parts = {}
+				for i = 1, select("#", ...) do
+					local v = args[i]
+					parts[i] = (typeof(v) == "table") and "[table]" or tostring(v)
+				end
+				addLog("OUT", self.Name .. ":" .. method .. "(" .. table.concat(parts, ", ") .. ")")
+			end
+		end
+		return oldNamecall(self, ...)
+	end)
+	addLog("OK", "Hook remote OUT aktif (aman).")
+else
+	addLog("WARN", "Executor tidak mendukung hookmetamethod; gunakan tombol 1-3.")
+end
+
+refreshBox()
