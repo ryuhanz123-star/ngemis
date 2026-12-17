@@ -1,0 +1,238 @@
+
+--[[
+    AUTO SHOP SYSTEM
+    SINGLE LOCALSCRIPT
+    Version 1.0
+]]
+
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+
+local Player = Players.LocalPlayer
+local PlayerGui = Player:WaitForChild("PlayerGui")
+
+-- SETTINGS
+local Threshold = 1
+local States = {
+    AutoBuyStock = false,
+    AutoRefill = false,
+    AutoDelivery = false,
+    AutoClaimKost = false,
+    AutoSpecialCustomer = false
+}
+
+local Features = {
+    {"Auto Buy Stock", "AutoBuyStock"},
+    {"Auto Refill Stock", "AutoRefill"},
+    {"Auto Delivery", "AutoDelivery"},
+    {"Auto Claim Kost", "AutoClaimKost"},
+    {"Auto Special Customer", "AutoSpecialCustomer"}
+}
+
+-- GUI
+local Gui = Instance.new("ScreenGui")
+Gui.Name = "AutoShopSystem"
+Gui.ResetOnSpawn = false
+Gui.Parent = PlayerGui
+
+local Main = Instance.new("Frame")
+Main.Size = UDim2.fromOffset(340, 425)
+Main.Position = UDim2.new(0.5, -170, 0.5, -212)
+Main.BackgroundColor3 = Color3.fromRGB(19, 17, 29)
+Main.BorderSizePixel = 0
+Main.Parent = Gui
+
+Instance.new("UICorner", Main).CornerRadius =
+    UDim.new(0, 14)
+
+local Stroke = Instance.new("UIStroke")
+Stroke.Color = Color3.fromRGB(140, 85, 230)
+Stroke.Thickness = 1.5
+Stroke.Parent = Main
+
+local function Create(class, props, parent)
+    local obj = Instance.new(class)
+    for k, v in pairs(props) do
+        obj[k] = v
+    end
+    obj.Parent = parent
+    return obj
+end
+
+Create("TextLabel", {
+    Size = UDim2.new(1, -55, 0, 38),
+    Position = UDim2.fromOffset(15, 7),
+    BackgroundTransparency = 1,
+    Text = "AUTO SHOP SYSTEM",
+    TextColor3 = Color3.fromRGB(220, 190, 255),
+    Font = Enum.Font.GothamBold,
+    TextSize = 18,
+    TextXAlignment = Enum.TextXAlignment.Left
+}, Main)
+
+Create("TextLabel", {
+    Size = UDim2.new(1, -30, 0, 20),
+    Position = UDim2.fromOffset(15, 42),
+    BackgroundTransparency = 1,
+    Text = "AUTOMATION CONTROL PANEL",
+    TextColor3 = Color3.fromRGB(145, 135, 165),
+    Font = Enum.Font.Gotham,
+    TextSize = 10,
+    TextXAlignment = Enum.TextXAlignment.Left
+}, Main)
+
+local Close = Create("TextButton", {
+    Size = UDim2.fromOffset(32, 32),
+    Position = UDim2.new(1, -42, 0, 8),
+    Text = "×",
+    TextSize = 22,
+    TextColor3 = Color3.new(1,1,1),
+    BackgroundColor3 = Color3.fromRGB(90, 45, 130),
+    Font = Enum.Font.GothamBold
+}, Main)
+
+Instance.new("UICorner", Close).CornerRadius =
+    UDim.new(0, 8)
+
+-- STOCK THRESHOLD
+Create("TextLabel", {
+    Size = UDim2.fromOffset(150, 30),
+    Position = UDim2.fromOffset(16, 76),
+    BackgroundTransparency = 1,
+    Text = "STOCK THRESHOLD",
+    TextColor3 = Color3.new(1,1,1),
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+    TextXAlignment = Enum.TextXAlignment.Left
+}, Main)
+
+local ThresholdButton = Create("TextButton", {
+    Size = UDim2.fromOffset(115, 30),
+    Position = UDim2.fromOffset(200, 74),
+    Text = "1 BARANG",
+    TextColor3 = Color3.new(1,1,1),
+    BackgroundColor3 = Color3.fromRGB(65,45,95),
+    Font = Enum.Font.GothamBold,
+    TextSize = 12
+}, Main)
+
+Instance.new("UICorner", ThresholdButton).CornerRadius =
+    UDim.new(0, 7)
+
+ThresholdButton.MouseButton1Click:Connect(function()
+    Threshold = Threshold == 1 and 9 or 1
+    ThresholdButton.Text = Threshold .. " BARANG"
+end)
+
+-- FEATURE BUTTONS
+local Buttons = {}
+
+local function SetFeature(name, value)
+    States[name] = value
+
+    local button = Buttons[name]
+    if button then
+        local title = button:GetAttribute("FeatureTitle")
+        button.Text = title .. (value and "     ON" or "     OFF")
+
+        button.BackgroundColor3 = value
+            and Color3.fromRGB(95, 50, 155)
+            or Color3.fromRGB(43, 40, 55)
+    end
+
+    -- LOCAL STATUS ONLY.
+    -- Connect to your own server-side game handlers here.
+    print("[AUTO SHOP]", name, value)
+end
+
+for i, feature in ipairs(Features) do
+    local title, name = feature[1], feature[2]
+
+    local button = Create("TextButton", {
+        Size = UDim2.new(1, -30, 0, 43),
+        Position = UDim2.fromOffset(15, 115 + (i-1)*50),
+        Text = title .. "     OFF",
+        TextColor3 = Color3.new(1,1,1),
+        BackgroundColor3 = Color3.fromRGB(43,40,55),
+        Font = Enum.Font.GothamSemibold,
+        TextSize = 12
+    }, Main)
+
+    button:SetAttribute("FeatureTitle", title)
+
+    Instance.new("UICorner", button).CornerRadius =
+        UDim.new(0, 8)
+
+    Buttons[name] = button
+
+    button.MouseButton1Click:Connect(function()
+        SetFeature(name, not States[name])
+    end)
+end
+
+-- START ALL
+local StartAll = Create("TextButton", {
+    Size = UDim2.fromOffset(145, 38),
+    Position = UDim2.fromOffset(15, 375),
+    Text = "START ALL",
+    TextColor3 = Color3.new(1,1,1),
+    BackgroundColor3 = Color3.fromRGB(105,55,175),
+    Font = Enum.Font.GothamBold,
+    TextSize = 12
+}, Main)
+
+Instance.new("UICorner", StartAll).CornerRadius =
+    UDim.new(0, 8)
+
+-- STOP ALL
+local StopAll = Create("TextButton", {
+    Size = UDim2.fromOffset(145, 38),
+    Position = UDim2.fromOffset(180, 375),
+    Text = "STOP ALL",
+    TextColor3 = Color3.new(1,1,1),
+    BackgroundColor3 = Color3.fromRGB(135,45,55),
+    Font = Enum.Font.GothamBold,
+    TextSize = 12
+}, Main)
+
+Instance.new("UICorner", StopAll).CornerRadius =
+    UDim.new(0, 8)
+
+StartAll.MouseButton1Click:Connect(function()
+    for _, feature in ipairs(Features) do
+        SetFeature(feature[2], true)
+    end
+end)
+
+StopAll.MouseButton1Click:Connect(function()
+    for _, feature in ipairs(Features) do
+        SetFeature(feature[2], false)
+    end
+end)
+
+-- OPEN / CLOSE
+local Open = Create("TextButton", {
+    Size = UDim2.fromOffset(48,48),
+    Position = UDim2.new(0,20,0.5,0),
+    Text = "AS",
+    TextColor3 = Color3.new(1,1,1),
+    BackgroundColor3 = Color3.fromRGB(95,50,155),
+    Font = Enum.Font.GothamBold,
+    TextSize = 16,
+    Visible = false
+}, Gui)
+
+Instance.new("UICorner", Open).CornerRadius =
+    UDim.new(1,0)
+
+Close.MouseButton1Click:Connect(function()
+    Main.Visible = false
+    Open.Visible = true
+end)
+
+Open.MouseButton1Click:Connect(function()
+    Main.Visible = true
+    Open.Visible = false
+end)
+
+print("AUTO SHOP SYSTEM LOADED")
