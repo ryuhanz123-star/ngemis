@@ -1,0 +1,365 @@
+-- WARUNG & KOST FULL AUTOMATION PANEL (5 FITUR - TANPA HOOK)
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local remotes = ReplicatedStorage:WaitForChild("Remotes")
+local marketPlots = workspace:WaitForChild("Market"):WaitForChild("Plots")
+
+-- Remotes terkonfirmasi
+local ShopAction = remotes:FindFirstChild("ShopAction")
+local JuraganAction = remotes:FindFirstChild("JuraganAction")
+local KosAction = remotes:FindFirstChild("KosAction")
+local PlayerAction = remotes:FindFirstChild("PlayerAction")
+
+local existing = playerGui:FindFirstChild("WarungFullPanel")
+if existing then existing:Destroy() end
+
+-- ==========================================
+-- STATE & PENGATURAN
+-- ==========================================
+local state = {
+	running = true,
+	minimized = false,
+	autoBuy = false,
+	buyThreshold = 9, -- bisa diganti ke 1 atau 9 lewat tombol GUI
+	autoRefill = false,
+	autoServe = false,
+	autoKost = false,
+	autoSpecial = false,
+	lastBuy = 0,
+	lastKost = 0,
+}
+
+-- ==========================================
+-- FUNGSI PEMBANTU (AMAN TANPA HOOK)
+-- ==========================================
+local function getMyPlot()
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not root then return nil end
+
+	local bestPlot, bestDist = nil, math.huge
+	for _, plot in ipairs(marketPlots:GetChildren()) do
+		local stall = plot:FindFirstChild("Stall")
+		local stations = stall and stall:FindFirstChild("Stations")
+		local counter = stations and stations:FindFirstChild("Counter")
+		local part = counter and counter:FindFirstChild("PromptPart")
+		if part and part:IsA("BasePart") then
+			local d = (root.Position - part.Position).Magnitude
+			if d < bestDist then
+				bestDist = d
+				bestPlot = plot
+			end
+		end
+	end
+	return bestPlot
+end
+
+local function triggerPrompt(prompt)
+	if not prompt or not prompt:IsA("ProximityPrompt") or not prompt.Enabled then return false end
+	if typeof(fireproximityprompt) == "function" then
+		pcall(fireproximityprompt, prompt)
+		return true
+	end
+	return false
+end
+
+local function getStorageNumbers()
+	local ok, txt = pcall(function()
+		return tostring(playerGui.WarungHud.ShopPanel.Content.Page_orders.ListHolder.List.Supplies.Storage.StorageText.Text)
+	end)
+	if not ok then return 0, 60, "GUDANG ?" end
+	local cur, max = string.match(txt, "(%d+)%s*/%s*(%d+)")
+	return tonumber(cur) or 0, tonumber(max) or 60, txt
+end
+
+local function isKosFull()
+	local ok, vis = pcall(function()
+		return playerGui.WarungHud.JuraganBar.Full.Visible
+	end)
+	if ok and vis then return true end
+	local ok2, sub = pcall(function()
+		return tostring(playerGui.WarungHud.TasksDock.TasksPanel.Body.RentBox.Subtitle.Text)
+	end)
+	return ok2 and string.find(string.lower(sub), "penuh", 1, true) ~= nil
+end
+
+local function parseNumber(str)
+	if not str then return nil end
+	local n = string.match(tostring(str), "(%d+)")
+	return tonumber(n)
+end
+
+-- Cek item di UI Supplies & beli 1 slot/kotak jika stok <= threshold
+local function checkAndBuySupplies()
+	if (tick() - state.lastBuy) < 2.0 then return end
+	local cur, max = getStorageNumbers()
+	if cur >= max then return end
+
+	local itemsFolder = nil
+	pcall(function()
+		itemsFolder = playerGui.WarungHud.ShopPanel.Content.Page_orders.ListHolder.List.Supplies.Body.Items.Body
+	end)
+	if not itemsFolder then return end
+
+	for _, itemCard in ipairs(itemsFolder:GetChildren()) do
+		if itemCard:IsA("GuiObject") then
+			local key = itemCard.Name -- misal: teh, lemon, susu, sate
+			local stockCount = nil
+			for _, d in ipairs(itemCard:GetDescendants()) do
+				if d:IsA("TextLabel") then
+					local low = string.lower(d.Text or "")
+					if string.find(low, "memiliki", 1, true) or string.find(low, "stok", 1, true) or string.match(low, "^%d+%s*/%s*%d+$") then
+						stockCount = parseNumber(d.Text)
+						break
+					end
+				end
+			end
+
+			if stockCount ~= nil and stockCount <= state.buyThreshold then
+				if ShopAction then
+					pcall(function()
+						ShopAction:FireServer("buy", key, 1)
+					end)
+				end
+				state.lastBuy = tick()
+				break -- beli 1 slot/kotak per siklus agar aman
+			end
+		end
+	end
+end
+
+-- ==========================================
+-- GUI CONTROL PANEL
+-- ==========================================
+local sg = Instance.new("ScreenGui")
+sg.Name = "WarungFullPanel"
+sg.ResetOnSpawn = false
+sg.Parent = playerGui
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.fromOffset(290, 316)
+frame.Position = UDim2.new(0, 12, 0, 120)
+frame.BackgroundColor3 = Color3.fromRGB(16, 16, 22)
+frame.Active = true
+frame.Draggable = true
+frame.Parent = sg
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+
+local topBar = Instance.new("Frame")
+topBar.Size = UDim2.new(1, 0, 0, 30)
+topBar.BackgroundColor3 = Color3.fromRGB(26, 26, 36)
+topBar.Parent = frame
+Instance.new("UICorner", topBar).CornerRadius = UDim.new(0, 10)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -44, 1, 0)
+title.Position = UDim2.fromOffset(10, 0)
+title.BackgroundTransparency = 1
+title.Font = Enum.Font.GothamBold
+title.TextSize = 11
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.TextColor3 = Color3.fromRGB(240, 240, 255)
+title.Text = "WARUNG & KOST HUB"
+title.Parent = topBar
+
+local btnMin = Instance.new("TextButton")
+btnMin.Size = UDim2.fromOffset(24, 20)
+btnMin.Position = UDim2.new(1, -30, 0, 5)
+btnMin.BackgroundColor3 = Color3.fromRGB(55, 55, 70)
+btnMin.Font = Enum.Font.GothamBold
+btnMin.TextSize = 11
+btnMin.TextColor3 = Color3.new(1, 1, 1)
+btnMin.Text = "-"
+btnMin.Parent = topBar
+Instance.new("UICorner", btnMin).CornerRadius = UDim.new(0, 5)
+
+local content = Instance.new("Frame")
+content.Size = UDim2.new(1, 0, 1, -32)
+content.Position = UDim2.fromOffset(0, 32)
+content.BackgroundTransparency = 1
+content.Parent = frame
+
+local lblStatus = Instance.new("TextLabel")
+lblStatus.Size = UDim2.new(1, -16, 0, 28)
+lblStatus.Position = UDim2.fromOffset(8, 4)
+lblStatus.BackgroundColor3 = Color3.fromRGB(10, 10, 14)
+lblStatus.Font = Enum.Font.Code
+lblStatus.TextSize = 9
+lblStatus.TextXAlignment = Enum.TextXAlignment.Center
+lblStatus.TextColor3 = Color3.fromRGB(185, 245, 195)
+lblStatus.Text = "Memuat status..."
+lblStatus.Parent = content
+Instance.new("UICorner", lblStatus).CornerRadius = UDim.new(0, 6)
+
+local function makeToggle(label, y, key)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(1, -16, 0, 30)
+	b.Position = UDim2.fromOffset(8, y)
+	b.BackgroundColor3 = Color3.fromRGB(48, 48, 60)
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 10
+	b.TextColor3 = Color3.new(1, 1, 1)
+	b.Text = label .. " : OFF"
+	b.Parent = content
+	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+
+	b.MouseButton1Click:Connect(function()
+		state[key] = not state[key]
+		b.Text = label .. (state[key] and " : ON" or " : OFF")
+		b.BackgroundColor3 = state[key] and Color3.fromRGB(34, 139, 76) or Color3.fromRGB(48, 48, 60)
+	end)
+	return b
+end
+
+makeToggle("1. Auto Beli Stok (1 Slot)", 38, "autoBuy")
+
+local btnThresh = Instance.new("TextButton")
+btnThresh.Size = UDim2.new(1, -16, 0, 24)
+btnThresh.Position = UDim2.fromOffset(8, 72)
+btnThresh.BackgroundColor3 = Color3.fromRGB(40, 82, 128)
+btnThresh.Font = Enum.Font.GothamBold
+btnThresh.TextSize = 9
+btnThresh.TextColor3 = Color3.new(1, 1, 1)
+btnThresh.Text = "Batas Auto Beli: Sisa <= 9 (Klik Ubah: 1 / 9)"
+btnThresh.Parent = content
+Instance.new("UICorner", btnThresh).CornerRadius = UDim.new(0, 5)
+
+btnThresh.MouseButton1Click:Connect(function()
+	state.buyThreshold = (state.buyThreshold == 9) and 1 or 9
+	btnThresh.Text = "Batas Auto Beli: Sisa <= " .. tostring(state.buyThreshold) .. " (Klik Ubah: 1 / 9)"
+end)
+
+makeToggle("2. Auto Refill Ke Tempatnya", 102, "autoRefill")
+makeToggle("3. Auto Kirim / Layani (No TP)", 138, "autoServe")
+makeToggle("4. Auto Klaim Uang Kost", 174, "autoKost")
+makeToggle("5. Auto Pelanggan Spesial", 210, "autoSpecial")
+
+local btnClose = Instance.new("TextButton")
+btnClose.Size = UDim2.new(1, -16, 0, 26)
+btnClose.Position = UDim2.fromOffset(8, 248)
+btnClose.BackgroundColor3 = Color3.fromRGB(145, 48, 48)
+btnClose.Font = Enum.Font.GothamBold
+btnClose.TextSize = 10
+btnClose.TextColor3 = Color3.new(1, 1, 1)
+btnClose.Text = "TUTUP PANEL"
+btnClose.Parent = content
+Instance.new("UICorner", btnClose).CornerRadius = UDim.new(0, 6)
+
+btnMin.MouseButton1Click:Connect(function()
+	state.minimized = not state.minimized
+	content.Visible = not state.minimized
+	frame.Size = state.minimized and UDim2.fromOffset(290, 30) or UDim2.fromOffset(290, 316)
+	btnMin.Text = state.minimized and "+" or "-"
+end)
+
+btnClose.MouseButton1Click:Connect(function()
+	state.running = false
+	sg:Destroy()
+end)
+
+-- ==========================================
+-- LOOP UTAMA
+-- ==========================================
+local RAK_LIST = {
+	"Rak_air", "Rak_jajan", "Rak_mie", "Rak_sabun",
+	"Rak_dingin", "Rak_kopi", "Rak_telur", "Rak_beras",
+}
+
+task.spawn(function()
+	while state.running do
+		local plot = getMyPlot()
+		local plotName = plot and plot.Name or "?"
+		local _, _, storageTxt = getStorageNumbers()
+		local kosFull = isKosFull()
+		lblStatus.Text = string.format("%s | %s | KOS: %s", plotName, storageTxt, kosFull and "PENUH!" or "OK")
+
+		-- 1. AUTO BELI STOK
+		if state.autoBuy then
+			checkAndBuySupplies()
+		end
+
+		if plot then
+			local stations = plot:FindFirstChild("Stall") and plot.Stall:FindFirstChild("Stations")
+			if stations then
+				-- 2. AUTO REFILL / ISI ULANG KE TEMPATNYA
+				if state.autoRefill then
+					local pPal = stations:FindFirstChild("StockPallet")
+						and stations.StockPallet:FindFirstChild("PromptPart")
+						and stations.StockPallet.PromptPart:FindFirstChild("Prompt")
+					triggerPrompt(pPal)
+
+					for _, rakName in ipairs(RAK_LIST) do
+						local rak = stations:FindFirstChild(rakName)
+						local pRak = rak and rak:FindFirstChild("PromptPart") and rak.PromptPart:FindFirstChild("Prompt")
+						if pRak and pRak.Enabled then
+							triggerPrompt(pRak)
+						end
+					end
+				end
+
+				-- 3. AUTO KIRIM / LAYANI TANPA TP
+				if state.autoServe then
+					local pCounter = stations:FindFirstChild("Counter")
+						and stations.Counter:FindFirstChild("PromptPart")
+						and stations.Counter.PromptPart:FindFirstChild("Prompt")
+					triggerPrompt(pCounter)
+
+					local teko = stations:FindFirstChild("Teko")
+					if teko then
+						local pAmbil = teko:FindFirstChild("TrayPromptPart") and teko.TrayPromptPart:FindFirstChild("TrayPrompt")
+						local pBuat = teko:FindFirstChild("PromptPart") and teko.PromptPart:FindFirstChild("Prompt")
+						if pAmbil and pAmbil.Enabled then triggerPrompt(pAmbil)
+						elseif pBuat and pBuat.Enabled then triggerPrompt(pBuat) end
+					end
+
+					local pg = stations:FindFirstChild("Panggangan")
+					if pg then
+						local pAmbil = pg:FindFirstChild("TrayPromptPart") and pg.TrayPromptPart:FindFirstChild("TrayPrompt")
+						local pBakar = pg:FindFirstChild("PromptPart") and pg.PromptPart:FindFirstChild("Prompt")
+						if pAmbil and pAmbil.Enabled then triggerPrompt(pAmbil)
+						elseif pBakar and pBakar.Enabled then triggerPrompt(pBakar) end
+					end
+				end
+			end
+
+			-- 5. AUTO PELANGGAN SPESIAL
+			if state.autoSpecial then
+				local paman = workspace:FindFirstChild("PamanHelper")
+				local pTalk = paman and paman:FindFirstChild("HumanoidRootPart") and paman.HumanoidRootPart:FindFirstChild("TalkPrompt")
+				if pTalk and pTalk.Enabled then
+					triggerPrompt(pTalk)
+				end
+
+				local anjing = plot:FindFirstChild("AnjingJaga")
+				local pWake = anjing and anjing:FindFirstChild("HumanoidRootPart") and anjing.HumanoidRootPart:FindFirstChild("WakePrompt")
+				if pWake and pWake.Enabled then
+					triggerPrompt(pWake)
+				end
+
+				-- Selesaikan juga pelanggan di Counter
+				local stations = plot:FindFirstChild("Stall") and plot.Stall:FindFirstChild("Stations")
+				local pCounter = stations and stations:FindFirstChild("Counter") and stations.Counter:FindFirstChild("PromptPart") and stations.Counter.PromptPart:FindFirstChild("Prompt")
+				if pCounter and pCounter.Enabled then
+					triggerPrompt(pCounter)
+				end
+			end
+		end
+
+		-- 4. AUTO KLAIM UANG KOST
+		if state.autoKost and kosFull and (tick() - state.lastKost) > 5.0 then
+			state.lastKost = tick()
+			if JuraganAction then
+				pcall(function() JuraganAction:FireServer("claim") end)
+				pcall(function() JuraganAction:FireServer("collect") end)
+			end
+			if KosAction then
+				pcall(function() KosAction:FireServer("claim") end)
+			end
+		end
+
+		task.wait(0.7)
+	end
+end)
