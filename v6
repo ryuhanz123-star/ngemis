@@ -1,0 +1,437 @@
+-- LocalScript Terpadu: Warung & Kost Automation Controller
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local remotes = ReplicatedStorage:WaitForChild("Remotes")
+
+local shopAction = remotes:WaitForChild("ShopAction")
+local playerAction = remotes:WaitForChild("PlayerAction")
+
+-- ==========================================
+-- KONFIGURASI UTAMA
+-- ==========================================
+local CONFIG = {
+	Threshold = 1, -- Ambang stok Auto Buy: 1 atau 9
+	BuyInterval = 1.0, -- Interval cek stok (detik)
+	BuyPendingTimeout = 4.5, -- Batas tunggu sebelum item boleh dicek ulang jika UI belum berubah
+
+	RefillInterval = 1.5, -- Interval cek unit rak untuk Auto Refill (detik)
+	RefillCooldownPerUnit = 4.0, -- Jeda anti-spam per ID unit
+
+	SpecialInterval = 1.5, -- Interval cek Special Customer (detik)
+	SpecialAcceptCooldown = 5.0, -- Jeda tunggu setelah accept sebelum coba deliver lagi
+	SpecialDeliverCooldown = 3.0, -- Jeda antar percobaan deliver
+}
+
+local STATES = {
+	AutoBuy = false,
+	AutoRefill = false,
+	AutoDelivery = false,
+	AutoKost = false,
+	AutoSpecialCustomer = false,
+}
+
+local ITEMS = {
+	{ id = "air", card = "Box_air", label = "Air Mineral" },
+	{ id = "jajan", card = "Box_jajan", label = "Keripik / Chitaro" },
+	{ id = "mie", card = "Box_mie", label = "MI INSTAN" },
+	{ id = "sabun", card = "Box_sabun", label = "Sabun & Sampo" },
+	{ id = "dingin", card = "Box_dingin", label = "MINUMAN DINGIN" },
+	{ id = "kopi", card = "Box_kopi", label = "Kopi Sachet" },
+	{ id = "telur", card = "Box_telur", label = "Telur" },
+	{ id = "beras", card = "Box_beras", label = "BERAS" },
+}
+
+-- ==========================================
+-- STATE ANTI-SPAM & TRACKING
+-- ==========================================
+local buyPending = {} -- [itemId] = { stockBefore = number, sentAt = number }
+local refillCooldowns = {} -- [unitId] = lastSentClock
+local specialOrders = {} -- [orderId] = { accepted = boolean, lastAccept = number, lastDeliver = number }
+
+-- ==========================================
+-- FUNGSI BANTU PEMBACA DATA
+-- ==========================================
+local function getCardsFolder()
+	local hud = playerGui:FindFirstChild("WarungHud")
+	if not hud then return nil end
+	local ok, res = pcall(function()
+		return hud.ShopPanel.Content.Page_orders.ListHolder.List.Cards
+	end)
+	return ok and res or nil
+end
+
+local function readCardStock(cardInstance)
+	if not cardInstance then return nil end
+	for _, desc in ipairs(cardInstance:GetDescendants()) do
+		if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+			local cur, maxVal = string.match(tostring(desc.Text), "(%d+)%s*/%s*(%d+)")
+			if cur and maxVal then
+				return tonumber(cur), tonumber(maxVal)
+			end
+		end
+	end
+	return nil
+end
+
+-- Mencari ID unit-... yang tersedia secara dinamis di Workspace / PlayerGui
+local function findAvailableUnitIds()
+	local found = {}
+	local seen = {}
+
+	local function collectFrom(root)
+		if not root then return end
+		for _, obj in ipairs(root:GetDescendants()) do
+			-- Lewati elemen yang jelas tersembunyi jika berupa GUI
+			if obj:IsA("GuiObject") and not obj.Visible then
+				continue
+			end
+
+			local nameMatch = string.match(tostring(obj.Name), "(unit%-[%w%-_]+)")
+			if nameMatch and not seen[nameMatch] then
+				seen[nameMatch] = true
+				table.insert(found, nameMatch)
+			end
+
+			for _, val in pairs(obj:GetAttributes()) do
+				local attrMatch = string.match(tostring(val), "(unit%-[%w%-_]+)")
+				if attrMatch and not seen[attrMatch] then
+					seen[attrMatch] = true
+					table.insert(found, attrMatch)
+				end
+			end
+		end
+	end
+
+	collectFrom(workspace)
+	collectFrom(playerGui)
+	return found
+end
+
+-- Mencari ID pesanan spesial (sp-...) & mengecek indikasi ketersediaan barang/siap antar
+local function findSpecialOrders()
+	local orders = {}
+	local seen = {}
+
+	local function scanRoot(root)
+		if not root then return end
+		for _, obj in ipairs(root:GetDescendants()) do
+			local spId = string.match(tostring(obj.Name), "(sp%-[%w%-_]+)")
+			if not spId then
+				for _, val in pairs(obj:GetAttributes()) do
+					local m = string.match(tostring(val), "(sp%-[%w%-_]+)")
+					if m then
+						spId = m
+						break
+					end
+				end
+			end
+
+			if spId and not seen[spId] then
+				seen[spId] = true
+				local container = obj:IsA("GuiObject") and obj or obj.Parent
+				local readyToDeliver = false
+
+				-- Cek teks/atribut pada container terkait untuk indikasi siap/tersedia
+				if container then
+					for _, d in ipairs(container:GetDescendants()) do
+						if d:IsA("TextLabel") or d:IsA("TextButton") then
+							local lower = string.lower(tostring(d.Text))
+							if string.find(lower, "antar", 1, true)
+								or string.find(lower, "deliver", 1, true)
+								or string.find(lower, "siap", 1, true)
+								or string.find(lower, "ready", 1, true) then
+								readyToDeliver = true
+							end
+						end
+					end
+					for attrName, attrVal in pairs(container:GetAttributes()) do
+						local lowerAttr = string.lower(tostring(attrName))
+						if (string.find(lowerAttr, "ready", 1, true) or string.find(lowerAttr, "available", 1, true))
+							and attrVal == true then
+							readyToDeliver = true
+						end
+					end
+				end
+
+				table.insert(orders, {
+					id = spId,
+					readyToDeliver = readyToDeliver,
+				})
+			end
+		end
+	end
+
+	scanRoot(playerGui)
+	scanRoot(workspace)
+	return orders
+end
+
+-- ==========================================
+-- PEMBUATAN MENU UI (BUKA/TUTUP + START/STOP ALL + TOGGLE TERPISAH)
+-- ==========================================
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "WarungKostControllerGui"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = playerGui
+
+local openCloseBtn = Instance.new("TextButton")
+openCloseBtn.Size = UDim2.fromOffset(135, 30)
+openCloseBtn.Position = UDim2.new(0, 14, 0.5, -185)
+openCloseBtn.BackgroundColor3 = Color3.fromRGB(32, 32, 40)
+openCloseBtn.Font = Enum.Font.GothamBold
+openCloseBtn.TextSize = 12
+openCloseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+openCloseBtn.Text = "MENU: TUTUP"
+openCloseBtn.Parent = screenGui
+Instance.new("UICorner", openCloseBtn).CornerRadius = UDim.new(0, 6)
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.fromOffset(250, 320)
+mainFrame.Position = UDim2.new(0, 14, 0.5, -150)
+mainFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+mainFrame.BorderSizePixel = 0
+mainFrame.Active = true
+mainFrame.Draggable = true
+mainFrame.Visible = true
+mainFrame.Parent = screenGui
+Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 8)
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Size = UDim2.new(1, -16, 0, 22)
+titleLabel.Position = UDim2.fromOffset(8, 6)
+titleLabel.BackgroundTransparency = 1
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.TextSize = 12
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+titleLabel.Text = "WARUNG & KOST AUTOMATION"
+titleLabel.Parent = mainFrame
+
+-- Tombol Ambang Stok (1 atau 9)
+local thresholdBtn = Instance.new("TextButton")
+thresholdBtn.Size = UDim2.new(1, -16, 0, 26)
+thresholdBtn.Position = UDim2.fromOffset(8, 32)
+thresholdBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 56)
+thresholdBtn.Font = Enum.Font.GothamSemibold
+thresholdBtn.TextSize = 11
+thresholdBtn.TextColor3 = Color3.fromRGB(240, 240, 240)
+thresholdBtn.Parent = mainFrame
+Instance.new("UICorner", thresholdBtn).CornerRadius = UDim.new(0, 6)
+
+-- Tombol Start All & Stop All
+local startAllBtn = Instance.new("TextButton")
+startAllBtn.Size = UDim2.new(0.5, -12, 0, 26)
+startAllBtn.Position = UDim2.fromOffset(8, 63)
+startAllBtn.BackgroundColor3 = Color3.fromRGB(34, 128, 64)
+startAllBtn.Font = Enum.Font.GothamBold
+startAllBtn.TextSize = 11
+startAllBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+startAllBtn.Text = "START ALL"
+startAllBtn.Parent = mainFrame
+Instance.new("UICorner", startAllBtn).CornerRadius = UDim.new(0, 6)
+
+local stopAllBtn = Instance.new("TextButton")
+stopAllBtn.Size = UDim2.new(0.5, -12, 0, 26)
+stopAllBtn.Position = UDim2.new(0.5, 4, 0, 63)
+stopAllBtn.BackgroundColor3 = Color3.fromRGB(145, 40, 40)
+stopAllBtn.Font = Enum.Font.GothamBold
+stopAllBtn.TextSize = 11
+stopAllBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+stopAllBtn.Text = "STOP ALL"
+stopAllBtn.Parent = mainFrame
+Instance.new("UICorner", stopAllBtn).CornerRadius = UDim.new(0, 6)
+
+local toggleMap = {}
+
+local function makeToggle(key, textLabel, yPos, enabledFeature)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, -16, 0, 28)
+	btn.Position = UDim2.fromOffset(8, yPos)
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 11
+	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	btn.Parent = mainFrame
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+
+	toggleMap[key] = { button = btn, label = textLabel, supported = enabledFeature }
+
+	btn.MouseButton1Click:Connect(function()
+		if not enabledFeature then
+			warn("[AUTO] '" .. textLabel .. "' menunggu log remote/aksi spesifik sebelum dijalankan.")
+			return
+		end
+		STATES[key] = not STATES[key]
+		if key == "AutoBuy" and not STATES[key] then
+			table.clear(buyPending)
+		end
+		refreshUI()
+	end)
+end
+
+makeToggle("AutoBuy", "Auto Buy Stock", 96, true)
+makeToggle("AutoRefill", "Auto Refill Rak", 129, true)
+makeToggle("AutoSpecialCustomer", "Auto Special Customer", 162, true)
+makeToggle("AutoDelivery", "Auto Delivery (Pending Log)", 195, false)
+makeToggle("AutoKost", "Auto Claim Kost (Pending Log)", 228, false)
+
+local statusFooter = Instance.new("TextLabel")
+statusFooter.Size = UDim2.new(1, -16, 0, 42)
+statusFooter.Position = UDim2.fromOffset(8, 264)
+statusFooter.BackgroundTransparency = 1
+statusFooter.Font = Enum.Font.Gotham
+statusFooter.TextSize = 10
+statusFooter.TextWrapped = true
+statusFooter.TextXAlignment = Enum.TextXAlignment.Left
+statusFooter.TextYAlignment = Enum.TextYAlignment.Top
+statusFooter.TextColor3 = Color3.fromRGB(185, 185, 200)
+statusFooter.Text = "Anti-spam aktif | Validasi transaksi di server"
+statusFooter.Parent = mainFrame
+
+function refreshUI()
+	thresholdBtn.Text = "Ambang Stok: <= " .. CONFIG.Threshold .. " (1 Kotak / 8 Item)"
+	for key, info in pairs(toggleMap) do
+		if not info.supported then
+			info.button.Text = info.label .. ": OFF"
+			info.button.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
+		elseif STATES[key] then
+			info.button.Text = info.label .. ": ON"
+			info.button.BackgroundColor3 = Color3.fromRGB(38, 150, 72)
+		else
+			info.button.Text = info.label .. ": OFF"
+			info.button.BackgroundColor3 = Color3.fromRGB(165, 45, 45)
+		end
+	end
+	openCloseBtn.Text = mainFrame.Visible and "MENU: TUTUP" or "MENU: BUKA"
+end
+
+openCloseBtn.MouseButton1Click:Connect(function()
+	mainFrame.Visible = not mainFrame.Visible
+	refreshUI()
+end)
+
+thresholdBtn.MouseButton1Click:Connect(function()
+	CONFIG.Threshold = (CONFIG.Threshold == 1) and 9 or 1
+	table.clear(buyPending)
+	refreshUI()
+end)
+
+startAllBtn.MouseButton1Click:Connect(function()
+	for key, info in pairs(toggleMap) do
+		if info.supported then
+			STATES[key] = true
+		end
+	end
+	refreshUI()
+end)
+
+stopAllBtn.MouseButton1Click:Connect(function()
+	for key in pairs(STATES) do
+		STATES[key] = false
+	end
+	table.clear(buyPending)
+	refreshUI()
+end)
+
+-- ==========================================
+-- LOOP 1: AUTO BUY STOCK (8 ITEM, 1/9, ANTI-SPAM)
+-- ==========================================
+task.spawn(function()
+	while true do
+		task.wait(CONFIG.BuyInterval)
+		if STATES.AutoBuy then
+			local cardsFolder = getCardsFolder()
+			if cardsFolder then
+				local now = os.clock()
+				for _, item in ipairs(ITEMS) do
+					if not STATES.AutoBuy then break end
+
+					local card = cardsFolder:FindFirstChild(item.card)
+					local curStock = readCardStock(card)
+					if curStock ~= nil then
+						local pending = buyPending[item.id]
+						if pending then
+							if curStock ~= pending.stockBefore or (now - pending.sentAt) >= CONFIG.BuyPendingTimeout then
+								buyPending[item.id] = nil
+								pending = nil
+							end
+						end
+
+						if not pending and curStock <= CONFIG.Threshold then
+							buyPending[item.id] = {
+								stockBefore = curStock,
+								sentAt = now,
+							}
+							shopAction:FireServer("box", item.id)
+							task.wait(0.25)
+						end
+					end
+				end
+			end
+		end
+	end
+end)
+
+-- ==========================================
+-- LOOP 2: AUTO REFILL DINAMIS (TANPA HARDCODE ID)
+-- ==========================================
+task.spawn(function()
+	while true do
+		task.wait(CONFIG.RefillInterval)
+		if STATES.AutoRefill then
+			local unitIds = findAvailableUnitIds()
+			local now = os.clock()
+			for _, unitId in ipairs(unitIds) do
+				if not STATES.AutoRefill then break end
+				local lastSent = refillCooldowns[unitId]
+				if not lastSent or (now - lastSent) >= CONFIG.RefillCooldownPerUnit then
+					refillCooldowns[unitId] = now
+					playerAction:FireServer("putAway", unitId)
+					task.wait(0.3)
+				end
+			end
+		end
+	end
+end)
+
+-- ==========================================
+-- LOOP 3: AUTO SPECIAL CUSTOMER (ACCEPT -> CEK KESIAPAN -> DELIVER)
+-- ==========================================
+task.spawn(function()
+	while true do
+		task.wait(CONFIG.SpecialInterval)
+		if STATES.AutoSpecialCustomer then
+			local orders = findSpecialOrders()
+			local now = os.clock()
+
+			for _, order in ipairs(orders) do
+				if not STATES.AutoSpecialCustomer then break end
+				local orderId = order.id
+				local state = specialOrders[orderId]
+				if not state then
+					state = { accepted = false, lastAccept = 0, lastDeliver = 0 }
+					specialOrders[orderId] = state
+				end
+
+				-- Tahap 1: Accept pesanan jika belum diterima
+				if not state.accepted and (now - state.lastAccept) >= CONFIG.SpecialAcceptCooldown then
+					state.lastAccept = now
+					state.accepted = true
+					playerAction:FireServer("special", "accept", orderId)
+					task.wait(0.4)
+				end
+
+				-- Tahap 2: Deliver hanya jika sudah di-accept dan indikasi siap/tersedia terpenuhi
+				if state.accepted and order.readyToDeliver and (now - state.lastDeliver) >= CONFIG.SpecialDeliverCooldown then
+					state.lastDeliver = now
+					playerAction:FireServer("special", "deliver", orderId)
+					task.wait(0.4)
+				end
+			end
+		end
+	end
+end)
+
+refreshUI()
