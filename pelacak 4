@@ -1,0 +1,280 @@
+-- Universal Feature & State Tracker (Client)
+-- Melacak: SEND/RECV remote, pemicu UI/Prompt, serta snapshot state/ID/UI saat kejadian berlangsung
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local remotes = ReplicatedStorage:WaitForChild("Remotes")
+
+local AUTO_COPY = true
+local PAUSED = false
+local HIDE_WISH = true
+local AUTO_SNAPSHOT_ON_ACTION = true
+local MAX_LINES = 140
+
+local logBuffer = {}
+
+local copyFn = nil
+if typeof(setclipboard) == "function" then
+	copyFn = setclipboard
+elseif typeof(toclipboard) == "function" then
+	copyFn = toclipboard
+end
+
+local function fmt(val, depth)
+	depth = depth or 0
+	if depth > 4 then return "{...}" end
+	local t = typeof(val)
+	if t == "string" then
+		return string.format("%q", val)
+	elseif t == "table" then
+		local parts = {}
+		local n = 0
+		for k, v in pairs(val) do
+			n += 1
+			if n > 20 then
+				table.insert(parts, "...more")
+				break
+			end
+			table.insert(parts, tostring(k) .. "=" .. fmt(v, depth + 1))
+		end
+		return "{" .. table.concat(parts, ", ") .. "}"
+	elseif t == "Instance" then
+		return string.format("%s [%s]", val.Name, val.ClassName)
+	else
+		return tostring(val)
+	end
+end
+
+local function fmtArgs(...)
+	local a = table.pack(...)
+	local out = {}
+	for i = 1, a.n do
+		table.insert(out, fmt(a[i]))
+	end
+	return table.concat(out, ", ")
+end
+
+-- UI Panel Kontrol & Salin Otomatis
+local sg = Instance.new("ScreenGui")
+sg.Name = "UniversalFeatureTrackerGui"
+sg.ResetOnSpawn = false
+sg.Parent = playerGui
+
+local panel = Instance.new("Frame")
+panel.Size = UDim2.fromOffset(255, 162)
+panel.Position = UDim2.new(1, -269, 0, 14)
+panel.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
+panel.BorderSizePixel = 0
+panel.Active = true
+panel.Draggable = true
+panel.Parent = sg
+Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 8)
+
+local copyBtn = Instance.new("TextButton")
+copyBtn.Size = UDim2.new(0.5, -9, 0, 25)
+copyBtn.Position = UDim2.fromOffset(6, 6)
+copyBtn.BackgroundColor3 = Color3.fromRGB(38, 145, 72)
+copyBtn.Font = Enum.Font.GothamBold
+copyBtn.TextSize = 10
+copyBtn.TextColor3 = Color3.new(1, 1, 1)
+copyBtn.Text = "AUTO SALIN: ON"
+copyBtn.Parent = panel
+Instance.new("UICorner", copyBtn).CornerRadius = UDim.new(0, 5)
+
+local snapBtn = Instance.new("TextButton")
+snapBtn.Size = UDim2.new(0.5, -9, 0, 25)
+snapBtn.Position = UDim2.new(0.5, 3, 0, 6)
+snapBtn.BackgroundColor3 = Color3.fromRGB(65, 55, 110)
+snapBtn.Font = Enum.Font.GothamBold
+snapBtn.TextSize = 10
+snapBtn.TextColor3 = Color3.new(1, 1, 1)
+snapBtn.Text = "SNAP STATE"
+snapBtn.Parent = panel
+Instance.new("UICorner", snapBtn).CornerRadius = UDim.new(0, 5)
+
+local pauseBtn = Instance.new("TextButton")
+pauseBtn.Size = UDim2.new(0.5, -9, 0, 24)
+pauseBtn.Position = UDim2.fromOffset(6, 35)
+pauseBtn.BackgroundColor3 = Color3.fromRGB(50, 50, 62)
+pauseBtn.Font = Enum.Font.GothamBold
+pauseBtn.TextSize = 10
+pauseBtn.TextColor3 = Color3.new(1, 1, 1)
+pauseBtn.Text = "PAUSE"
+pauseBtn.Parent = panel
+Instance.new("UICorner", pauseBtn).CornerRadius = UDim.new(0, 5)
+
+local wishBtn = Instance.new("TextButton")
+wishBtn.Size = UDim2.new(0.5, -9, 0, 24)
+wishBtn.Position = UDim2.new(0.5, 3, 0, 35)
+wishBtn.BackgroundColor3 = Color3.fromRGB(50, 50, 62)
+wishBtn.Font = Enum.Font.GothamBold
+wishBtn.TextSize = 10
+wishBtn.TextColor3 = Color3.new(1, 1, 1)
+wishBtn.Text = "WISH: HIDE"
+wishBtn.Parent = panel
+Instance.new("UICorner", wishBtn).CornerRadius = UDim.new(0, 5)
+
+local outBox = Instance.new("TextBox")
+outBox.Size = UDim2.new(1, -12, 0, 92)
+outBox.Position = UDim2.fromOffset(6, 64)
+outBox.BackgroundColor3 = Color3.fromRGB(13, 13, 17)
+outBox.TextColor3 = Color3.fromRGB(220, 235, 220)
+outBox.Font = Enum.Font.Code
+outBox.TextSize = 9
+outBox.TextXAlignment = Enum.TextXAlignment.Left
+outBox.TextYAlignment = Enum.TextYAlignment.Top
+outBox.TextWrapped = true
+outBox.ClearTextOnFocus = false
+outBox.MultiLine = true
+outBox.Text = copyFn and "Auto-salin aktif." or "Salin manual dari kotak ini."
+outBox.Parent = panel
+Instance.new("UICorner", outBox).CornerRadius = UDim.new(0, 5)
+
+local function syncOut()
+	local text = table.concat(logBuffer, "\n")
+	outBox.Text = text
+	if AUTO_COPY and copyFn then
+		pcall(copyFn, text)
+	end
+end
+
+local function pushLog(tag, msg)
+	if PAUSED then return end
+	local line = string.format("[%s] %s", tag, msg)
+	print(line)
+	table.insert(logBuffer, line)
+	if #logBuffer > MAX_LINES then
+		table.remove(logBuffer, 1)
+	end
+	syncOut()
+end
+
+-- Snapshot kondisi UI & objek relevan saat dipicu
+local function captureSnapshot(reason)
+	if PAUSED then return end
+	local visibleHints = {}
+	local count = 0
+
+	for _, desc in ipairs(playerGui:GetDescendants()) do
+		if desc:IsDescendantOf(panel) then continue end
+		if desc:IsA("GuiObject") and desc.Visible then
+			if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+				local txt = string.gsub(tostring(desc.Text), "%s+", " ")
+				if txt ~= "" and #txt <= 60 then
+					count += 1
+					if count <= 14 then
+						table.insert(visibleHints, string.format("%s=%q", desc.Name, txt))
+					end
+				end
+			end
+		end
+	end
+
+	pushLog("SNAP (" .. tostring(reason) .. ")", "VisibleUI: " .. (#visibleHints > 0 and table.concat(visibleHints, " | ") or "none"))
+end
+
+-- 1. Hook semua RemoteEvent (RECV)
+local hookedEvent = {}
+local function hookEvent(obj)
+	if obj:IsA("RemoteEvent") and not hookedEvent[obj] then
+		hookedEvent[obj] = true
+		obj.OnClientEvent:Connect(function(...)
+			local argsStr = fmtArgs(...)
+			if HIDE_WISH and string.find(argsStr, '"wish"', 1, true) then return end
+			pushLog("RECV <- " .. obj.Name, argsStr)
+		end)
+	end
+end
+for _, d in ipairs(game:GetDescendants()) do hookEvent(d) end
+game.DescendantAdded:Connect(hookEvent)
+
+-- 2. Hook semua :FireServer / :InvokeServer (SEND)
+if typeof(hookmetamethod) == "function" and typeof(getnamecallmethod) == "function" then
+	local oldNamecall
+	oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+		local method = getnamecallmethod()
+		if not PAUSED and (method == "FireServer" or method == "InvokeServer") and typeof(self) == "Instance" then
+			local argsStr = fmtArgs(...)
+			local isWish = HIDE_WISH and self.Name == "PlayerAction" and string.find(argsStr, '"wish"', 1, true)
+			if not isWish then
+				pushLog("SEND -> " .. self.Name, string.format(":%s(%s)", method, argsStr))
+				if AUTO_SNAPSHOT_ON_ACTION and (self.Name == "PlayerAction" or self.Name == "ShopAction" or self.Name == "JuraganAction" or self.Name == "KosAction") then
+					task.defer(captureSnapshot, self.Name)
+				end
+			end
+		end
+		return oldNamecall(self, ...)
+	end)
+end
+
+-- 3. Hook ProximityPrompt & ClickDetector
+ProximityPromptService.PromptTriggered:Connect(function(prompt, plr)
+	if plr == player then
+		pushLog("PROMPT", string.format("Obj=%q Act=%q | Parent=%s", prompt.ObjectText, prompt.ActionText, prompt.Parent and prompt.Parent.Name or "nil"))
+		if AUTO_SNAPSHOT_ON_ACTION then
+			task.defer(captureSnapshot, "PROMPT")
+		end
+	end
+end)
+
+local hookedClick = {}
+local function hookClick(cd)
+	if cd:IsA("ClickDetector") and not hookedClick[cd] then
+		hookedClick[cd] = true
+		cd.MouseClick:Connect(function()
+			pushLog("CLICK3D", cd.Parent and cd.Parent:GetFullName() or "nil")
+		end)
+	end
+end
+for _, d in ipairs(workspace:GetDescendants()) do hookClick(d) end
+workspace.DescendantAdded:Connect(hookClick)
+
+-- 4. Hook klik tombol UI
+local hookedBtn = {}
+local function watchBtn(obj)
+	if (obj:IsA("TextButton") or obj:IsA("ImageButton")) and not hookedBtn[obj] then
+		if obj:FindFirstAncestor("UniversalFeatureTrackerGui") then return end
+		hookedBtn[obj] = true
+		obj.MouseButton1Click:Connect(function()
+			local anc = {}
+			local cur = obj.Parent
+			local depth = 0
+			while cur and cur ~= game and depth < 5 do
+				depth += 1
+				table.insert(anc, cur.Name)
+				cur = cur.Parent
+			end
+			pushLog("BTN", string.format("Name=%q Text=%q | Anc=[%s]", obj.Name, obj:IsA("TextButton") and obj.Text or "", table.concat(anc, " <- ")))
+		end)
+	end
+end
+for _, d in ipairs(playerGui:GetDescendants()) do watchBtn(d) end
+playerGui.DescendantAdded:Connect(watchBtn)
+
+-- Kontrol tombol panel
+copyBtn.MouseButton1Click:Connect(function()
+	AUTO_COPY = not AUTO_COPY
+	copyBtn.Text = AUTO_COPY and "AUTO SALIN: ON" or "AUTO SALIN: OFF"
+	copyBtn.BackgroundColor3 = AUTO_COPY and Color3.fromRGB(38, 145, 72) or Color3.fromRGB(145, 45, 45)
+	if AUTO_COPY then syncOut() end
+end)
+
+snapBtn.MouseButton1Click:Connect(function()
+	captureSnapshot("MANUAL")
+end)
+
+pauseBtn.MouseButton1Click:Connect(function()
+	PAUSED = not PAUSED
+	pauseBtn.Text = PAUSED and "RESUME" or "PAUSE"
+end)
+
+wishBtn.MouseButton1Click:Connect(function()
+	HIDE_WISH = not HIDE_WISH
+	wishBtn.Text = HIDE_WISH and "WISH: SHOW" or "WISH: HIDE"
+end)
+
+pushLog("UNIVERSAL TRACKER", "Aktif. Setiap aksi & snapshot UI otomatis disalin.")
