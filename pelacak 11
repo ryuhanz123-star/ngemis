@@ -1,0 +1,207 @@
+-- Warung & Kost Control Panel (Read-Safe, Tanpa Hook)
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local marketPlots = workspace:WaitForChild("Market"):WaitForChild("Plots")
+
+local existing = playerGui:FindFirstChild("WarungControlPanel")
+if existing then existing:Destroy() end
+
+-- ==========================================
+-- 1. FUNGSI PEMBANTU (UI & PLOT TERDEKAT)
+-- ==========================================
+local function getMyPlot()
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not root then return nil end
+
+	local bestPlot, bestDist = nil, math.huge
+	for _, plot in ipairs(marketPlots:GetChildren()) do
+		local stall = plot:FindFirstChild("Stall")
+		local stations = stall and stall:FindFirstChild("Stations")
+		local counter = stations and stations:FindFirstChild("Counter")
+		local part = counter and counter:FindFirstChild("PromptPart")
+		if part and part:IsA("BasePart") then
+			local d = (root.Position - part.Position).Magnitude
+			if d < bestDist then
+				bestDist = d
+				bestPlot = plot
+			end
+		end
+	end
+	return bestPlot
+end
+
+local function triggerPrompt(prompt)
+	if not prompt or not prompt.Enabled then return false end
+	if typeof(fireproximityprompt) == "function" then
+		pcall(fireproximityprompt, prompt)
+		return true
+	end
+	return false
+end
+
+local function getStorageText()
+	local ok, txt = pcall(function()
+		return playerGui.WarungHud.ShopPanel.Content.Page_orders.ListHolder.List.Supplies.Storage.StorageText.Text
+	end)
+	return ok and tostring(txt) or "GUDANG ?"
+end
+
+local function isKosFull()
+	local ok, vis = pcall(function()
+		return playerGui.WarungHud.JuraganBar.Full.Visible
+	end)
+	if ok and vis then return true end
+	local ok2, sub = pcall(function()
+		return tostring(playerGui.WarungHud.TasksDock.TasksPanel.Body.RentBox.Subtitle.Text)
+	end)
+	return ok2 and string.find(string.lower(sub), "penuh", 1, true) ~= nil
+end
+
+-- ==========================================
+-- 2. STATE TOGGLE
+-- ==========================================
+local state = {
+	autoCounter = false,
+	autoEsTeh = false,
+	autoSate = false,
+	autoPallet = false,
+	running = true,
+}
+
+-- ==========================================
+-- 3. GUI CONTROL PANEL
+-- ==========================================
+local sg = Instance.new("ScreenGui")
+sg.Name = "WarungControlPanel"
+sg.ResetOnSpawn = false
+sg.Parent = playerGui
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.fromOffset(250, 250)
+frame.Position = UDim2.new(0, 12, 0, 120)
+frame.BackgroundColor3 = Color3.fromRGB(18, 18, 24)
+frame.Active = true
+frame.Draggable = true
+frame.Parent = sg
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -16, 0, 22)
+title.Position = UDim2.fromOffset(8, 6)
+title.BackgroundTransparency = 1
+title.Font = Enum.Font.GothamBold
+title.TextSize = 11
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.TextColor3 = Color3.new(1, 1, 1)
+title.Text = "WARUNG & KOST PANEL"
+title.Parent = frame
+
+local lblStatus = Instance.new("TextLabel")
+lblStatus.Size = UDim2.new(1, -16, 0, 32)
+lblStatus.Position = UDim2.fromOffset(8, 28)
+lblStatus.BackgroundColor3 = Color3.fromRGB(11, 11, 15)
+lblStatus.Font = Enum.Font.Code
+lblStatus.TextSize = 9
+lblStatus.TextXAlignment = Enum.TextXAlignment.Left
+lblStatus.TextYAlignment = Enum.TextYAlignment.Center
+lblStatus.TextColor3 = Color3.fromRGB(205, 240, 210)
+lblStatus.Text = " Memuat status..."
+lblStatus.Parent = frame
+Instance.new("UICorner", lblStatus).CornerRadius = UDim.new(0, 5)
+
+local function makeToggle(label, y, key)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(1, -16, 0, 28)
+	b.Position = UDim2.fromOffset(8, y)
+	b.BackgroundColor3 = Color3.fromRGB(55, 55, 65)
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 10
+	b.TextColor3 = Color3.new(1, 1, 1)
+	b.Text = label .. ": OFF"
+	b.Parent = frame
+	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+
+	b.MouseButton1Click:Connect(function()
+		state[key] = not state[key]
+		b.Text = label .. (state[key] and ": ON" or ": OFF")
+		b.BackgroundColor3 = state[key] and Color3.fromRGB(38, 135, 72) or Color3.fromRGB(55, 55, 65)
+	end)
+	return b
+end
+
+makeToggle("Auto Layani (Counter)", 68, "autoCounter")
+makeToggle("Auto Es Teh (Buat/Ambil)", 100, "autoEsTeh")
+makeToggle("Auto Sate (Bakar/Ambil)", 132, "autoSate")
+makeToggle("Auto Stok Palet", 164, "autoPallet")
+
+local btnClose = Instance.new("TextButton")
+btnClose.Size = UDim2.new(1, -16, 0, 26)
+btnClose.Position = UDim2.fromOffset(8, 206)
+btnClose.BackgroundColor3 = Color3.fromRGB(145, 48, 48)
+btnClose.Font = Enum.Font.GothamBold
+btnClose.TextSize = 10
+btnClose.TextColor3 = Color3.new(1, 1, 1)
+btnClose.Text = "TUTUP PANEL"
+btnClose.Parent = frame
+Instance.new("UICorner", btnClose).CornerRadius = UDim.new(0, 6)
+
+btnClose.MouseButton1Click:Connect(function()
+	state.running = false
+	sg:Destroy()
+end)
+
+-- ==========================================
+-- 4. LOOP UTAMA
+-- ==========================================
+task.spawn(function()
+	while state.running do
+		local plot = getMyPlot()
+		local plotName = plot and plot.Name or "?"
+		local kosStr = isKosFull() and "KOS: PENUH!" or "KOS: OK"
+		lblStatus.Text = string.format(" %s | %s | %s", plotName, getStorageText(), kosStr)
+
+		if plot then
+			local stations = plot:FindFirstChild("Stall") and plot.Stall:FindFirstChild("Stations")
+			if stations then
+				if state.autoCounter then
+					local p = stations:FindFirstChild("Counter") and stations.Counter:FindFirstChild("PromptPart") and stations.Counter.PromptPart:FindFirstChild("Prompt")
+					triggerPrompt(p)
+				end
+				if state.autoEsTeh then
+					local teko = stations:FindFirstChild("Teko")
+					if teko then
+						local pBuat = teko:FindFirstChild("PromptPart") and teko.PromptPart:FindFirstChild("Prompt")
+						local pAmbil = teko:FindFirstChild("TrayPromptPart") and teko.TrayPromptPart:FindFirstChild("TrayPrompt")
+						if pAmbil and pAmbil.Enabled then
+							triggerPrompt(pAmbil)
+						elseif pBuat and pBuat.Enabled then
+							triggerPrompt(pBuat)
+						end
+					end
+				end
+				if state.autoSate then
+					local pg = stations:FindFirstChild("Panggangan")
+					if pg then
+						local pBakar = pg:FindFirstChild("PromptPart") and pg.PromptPart:FindFirstChild("Prompt")
+						local pAmbil = pg:FindFirstChild("TrayPromptPart") and pg.TrayPromptPart:FindFirstChild("TrayPrompt")
+						if pAmbil and pAmbil.Enabled then
+							triggerPrompt(pAmbil)
+						elseif pBakar and pBakar.Enabled then
+							triggerPrompt(pBakar)
+						end
+					end
+				end
+				if state.autoPallet then
+					local pPal = stations:FindFirstChild("StockPallet") and stations.StockPallet:FindFirstChild("PromptPart") and stations.StockPallet.PromptPart:FindFirstChild("Prompt")
+					triggerPrompt(pPal)
+				end
+			end
+		end
+
+		task.wait(0.6)
+	end
+end)
