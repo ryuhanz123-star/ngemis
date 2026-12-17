@@ -1,0 +1,209 @@
+
+--[[
+    FULL CLIENT DATA TRACKER
+    Roblox LocalScript
+    Lokasi: StarterPlayerScripts
+    Mengumpulkan data yang tersedia untuk client.
+    
+    Batasan:
+    Tidak dapat membaca source server,
+    meng-hook FireServer script lain,
+    atau melihat data server yang tidak direplikasi.
+]]
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+
+local Player = Players.LocalPlayer
+
+local Config = {
+    ScanWorkspace = true,
+    ScanReplicatedStorage = true,
+    TrackRemoteEvents = true,
+    TrackRemoteFunctions = true,
+    TrackValues = true,
+    TrackAttributes = true,
+    TrackNewInstances = true,
+    MaxDepth = 6,
+}
+
+local tracked = {}
+local connections = {}
+local count = {
+    RemoteEvent = 0,
+    RemoteFunction = 0,
+    Values = 0,
+    Instances = 0,
+}
+
+local function log(category, ...)
+    print("[CLIENT TRACKER][" .. category .. "]", ...)
+end
+
+local function serialize(value, depth)
+    depth = depth or 0
+
+    if depth >= Config.MaxDepth then
+        return "<MAX DEPTH>"
+    end
+
+    local kind = typeof(value)
+
+    if kind == "Instance" then
+        return value:GetFullName()
+    elseif kind == "table" then
+        local result = {}
+
+        for key, item in pairs(value) do
+            result[#result + 1] =
+                "[" .. tostring(key) .. "] = " ..
+                serialize(item, depth + 1)
+        end
+
+        return "{ " .. table.concat(result, ", ") .. " }"
+    elseif kind == "string" then
+        return string.format("%q", value)
+    else
+        return tostring(value)
+    end
+end
+
+local function logArguments(...)
+    local args = table.pack(...)
+
+    for i = 1, args.n do
+        log("ARGUMENT", i, serialize(args[i]))
+    end
+end
+
+local function trackRemote(obj)
+    if tracked[obj] then
+        return
+    end
+
+    if obj:IsA("RemoteEvent") and Config.TrackRemoteEvents then
+        tracked[obj] = true
+        count.RemoteEvent += 1
+
+        log("REMOTE EVENT", obj:GetFullName())
+
+        connections[obj] = obj.OnClientEvent:Connect(function(...)
+            log("INCOMING EVENT", obj:GetFullName())
+            logArguments(...)
+        })
+
+    elseif obj:IsA("RemoteFunction") and Config.TrackRemoteFunctions then
+        tracked[obj] = true
+        count.RemoteFunction += 1
+
+        log("REMOTE FUNCTION", obj:GetFullName())
+    end
+end
+
+local function trackValue(obj)
+    if not Config.TrackValues or not obj:IsA("ValueBase") then
+        return
+    end
+
+    if tracked[obj] then
+        return
+    end
+
+    tracked[obj] = true
+    count.Values += 1
+
+    log("VALUE FOUND", obj:GetFullName(), serialize(obj.Value))
+
+    connections[obj] = obj.Changed:Connect(function(newValue)
+        log("VALUE CHANGED", obj:GetFullName(), serialize(newValue))
+    end)
+end
+
+local function trackAttributes(obj)
+    if not Config.TrackAttributes then
+        return
+    end
+
+    local attributes = obj:GetAttributes()
+
+    for name, value in pairs(attributes) do
+        log("ATTRIBUTE", obj:GetFullName(), name, serialize(value))
+    end
+
+    obj.AttributeChanged:Connect(function(name)
+        log(
+            "ATTRIBUTE CHANGED",
+            obj:GetFullName(),
+            name,
+            serialize(obj:GetAttribute(name))
+        )
+    end)
+end
+
+local function inspect(obj)
+    if tracked[obj] then
+        return
+    end
+
+    if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
+        trackRemote(obj)
+        return
+    end
+
+    if obj:IsA("ValueBase") then
+        trackValue(obj)
+    else
+        tracked[obj] = true
+    end
+
+    count.Instances += 1
+
+    if Config.TrackAttributes then
+        trackAttributes(obj)
+    end
+
+    if Config.TrackNewInstances then
+        log("INSTANCE", obj.ClassName, obj:GetFullName())
+    end
+end
+
+local function scan(root)
+    log("SCAN START", root:GetFullName())
+
+    inspect(root)
+
+    for _, obj in ipairs(root:GetDescendants()) do
+        inspect(obj)
+    end
+
+    root.DescendantAdded:Connect(function(obj)
+        inspect(obj)
+        log("NEW INSTANCE", obj.ClassName, obj:GetFullName())
+    end)
+
+    log("SCAN COMPLETE", root:GetFullName())
+end
+
+log("STARTING")
+log("PLAYER", Player.Name)
+
+if Config.ScanReplicatedStorage then
+    scan(ReplicatedStorage)
+end
+
+if Config.ScanWorkspace then
+    scan(Workspace)
+end
+
+task.wait(2)
+
+log("TRACKER AKTIF")
+log("PEMINDAIAN SELESAI")
+
+for name, amount in pairs(count) do
+    log("TOTAL", name, amount)
+end
+
+log("DATA TRACKER READY")
