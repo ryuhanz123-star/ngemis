@@ -1,0 +1,268 @@
+-- Pro Action & State Tracker (Client)
+-- Melacak: SEND/RECV remote, klik tombol UI terkait aksi, perubahan attribute/value, dan ringkasan ID dinamis
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local remotes = ReplicatedStorage:WaitForChild("Remotes")
+
+local TRACKING_PAUSED = false
+local SHOW_NOISY_WISH = false -- Ubah ke true jika ingin melihat wish="active" yang berulang
+
+-- Formatter aman untuk string, number, table, dan Instance
+local function fmt(val, depth)
+	depth = depth or 0
+	if depth > 4 then
+		return "{...}"
+	end
+	local t = typeof(val)
+	if t == "string" then
+		return string.format("%q", val)
+	elseif t == "table" then
+		local parts = {}
+		local count = 0
+		for k, v in pairs(val) do
+			count += 1
+			if count > 15 then
+				table.insert(parts, "...more")
+				break
+			end
+			table.insert(parts, tostring(k) .. "=" .. fmt(v, depth + 1))
+		end
+		return "{" .. table.concat(parts, ", ") .. "}"
+	elseif t == "Instance" then
+		return string.format("%s [%s]", val.Name, val.ClassName)
+	elseif t == "Vector3" or t == "CFrame" or t == "UDim2" or t == "Color3" then
+		return string.format("%s(%s)", t, tostring(val))
+	else
+		return tostring(val)
+	end
+end
+
+local function fmtArgs(...)
+	local args = table.pack(...)
+	local out = {}
+	for i = 1, args.n do
+		table.insert(out, fmt(args[i]))
+	end
+	return table.concat(out, ", ")
+end
+
+local function logLine(tag, msg)
+	if TRACKING_PAUSED then
+		return
+	end
+	print(string.format("[%s] %s", tag, msg))
+end
+
+-- 1. Hook 2-Arah Remote (:FireServer / :InvokeServer & OnClientEvent)
+local hookedRemotes = {}
+
+local function attachRecv(remote)
+	if not remote:IsA("RemoteEvent") or hookedRemotes[remote] then
+		return
+	end
+	hookedRemotes[remote] = true
+	remote.OnClientEvent:Connect(function(...)
+		if TRACKING_PAUSED then return end
+		local argStr = fmtArgs(...)
+		if not SHOW_NOISY_WISH and string.find(argStr, '"wish"', 1, true) then
+			return
+		end
+		logLine("RECV <- " .. remote.Name, argStr)
+	end)
+end
+
+for _, obj in ipairs(remotes:GetDescendants()) do
+	attachRecv(obj)
+end
+
+remotes.DescendantAdded:Connect(attachRecv)
+
+if typeof(hookmetamethod) == "function" and typeof(getnamecallmethod) == "function" then
+	local oldNamecall
+	oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+		local method = getnamecallmethod()
+		if not TRACKING_PAUSED and (method == "FireServer" or method == "InvokeServer") and typeof(self) == "Instance" then
+			if self:IsDescendantOf(remotes) then
+				local argStr = fmtArgs(...)
+				local isWishSpam = (not SHOW_NOISY_WISH) and self.Name == "PlayerAction" and string.find(argStr, '"wish"', 1, true)
+				if not isWishSpam then
+					logLine("SEND -> " .. self.Name, string.format(":%s(%s)", method, argStr))
+				end
+			end
+		end
+		return oldNamecall(self, ...)
+	end)
+	logLine("PRO TRACKER", "Hook 2-arah (SEND & RECV) aktif.")
+else
+	warn("[PRO TRACKER] hookmetamethod tidak tersedia di konteks ini.")
+end
+
+-- 2. Pelacak Klik Tombol UI (membantu melihat tombol mana yang ditekan saat klaim kost / refill / antar)
+local trackedButtons = {}
+
+local function watchButton(btn)
+	if not (btn:IsA("TextButton") or btn:IsA("ImageButton")) or trackedButtons[btn] then
+		return
+	end
+	if btn:IsDescendantOf(playerGui:FindFirstChild("ProTrackerGui") or Instance.new("Folder")) then
+		return
+	end
+	trackedButtons[btn] = true
+
+	btn.MouseButton1Click:Connect(function()
+		if TRACKING_PAUSED then return end
+		local labelText = btn:IsA("TextButton") and btn.Text or ""
+		local extra = ""
+		for _, child in ipairs(btn:GetChildren()) do
+			if child:IsA("TextLabel") and child.Text ~= "" then
+				extra = extra .. " | SubText=" .. string.format("%q", child.Text)
+			end
+		end
+		logLine("UI CLICK", string.format("Name=%q Text=%q%s | Path=%s", btn.Name, labelText, extra, btn:GetFullName()))
+	end)
+end
+
+for _, desc in ipairs(playerGui:GetDescendants()) do
+	watchButton(desc)
+end
+
+playerGui.DescendantAdded:Connect(watchButton)
+
+-- 3. Pelacak Perubahan Attribute / Value di Player & PlayerGui (berguna untuk membaca state/ID dinamis)
+local function watchObjectChanges(obj)
+	if obj:IsDescendantOf(playerGui:FindFirstChild("ProTrackerGui") or Instance.new("Folder")) then
+		return
+	end
+
+	obj.AttributeChanged:Connect(function(attrName)
+		if TRACKING_PAUSED then return end
+		local val = obj:GetAttribute(attrName)
+		local lowerName = string.lower(attrName)
+		if string.find(lowerName, "kos")
+			or string.find(lowerName, "unit")
+			or string.find(lowerName, "stock")
+			or string.find(lowerName, "order")
+			or string.find(lowerName, "special")
+			or string.find(lowerName, "coin") then
+			logLine("ATTR CHANGE", string.format("%s.%s = %s | Path=%s", obj.Name, attrName, fmt(val), obj:GetFullName()))
+		end
+	end)
+
+	if obj:IsA("ValueBase") then
+		obj.Changed:Connect(function(newVal)
+			if TRACKING_PAUSED then return end
+			local lowerName = string.lower(obj.Name)
+			if string.find(lowerName, "kos")
+				or string.find(lowerName, "unit")
+				or string.find(lowerName, "stock")
+				or string.find(lowerName, "order")
+				or string.find(lowerName, "special")
+				or string.find(lowerName, "coin") then
+				logLine("VAL CHANGE", string.format("%s = %s | Path=%s", obj.Name, fmt(newVal), obj:GetFullName()))
+			end
+		end)
+	end
+end
+
+for _, obj in ipairs(player:GetDescendants()) do
+	watchObjectChanges(obj)
+end
+player.DescendantAdded:Connect(watchObjectChanges)
+
+for _, obj in ipairs(playerGui:GetDescendants()) do
+	watchObjectChanges(obj)
+end
+playerGui.DescendantAdded:Connect(watchObjectChanges)
+
+-- 4. Mini Bar Kontrol (Pause/Resume + Filter Wish + Scan ID Cepat)
+local gui = Instance.new("ScreenGui")
+gui.Name = "ProTrackerGui"
+gui.ResetOnSpawn = false
+gui.Parent = playerGui
+
+local bar = Instance.new("Frame")
+bar.Size = UDim2.fromOffset(230, 96)
+bar.Position = UDim2.new(1, -244, 0, 14)
+bar.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+bar.BorderSizePixel = 0
+bar.Active = true
+bar.Draggable = true
+bar.Parent = gui
+Instance.new("UICorner", bar).CornerRadius = UDim.new(0, 8)
+
+local pauseBtn = Instance.new("TextButton")
+pauseBtn.Size = UDim2.new(1, -12, 0, 26)
+pauseBtn.Position = UDim2.fromOffset(6, 6)
+pauseBtn.BackgroundColor3 = Color3.fromRGB(45, 130, 75)
+pauseBtn.Font = Enum.Font.GothamBold
+pauseBtn.TextSize = 11
+pauseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+pauseBtn.Text = "TRACKER: AKTIF (KLIK PAUSE)"
+pauseBtn.Parent = bar
+Instance.new("UICorner", pauseBtn).CornerRadius = UDim.new(0, 6)
+
+local wishBtn = Instance.new("TextButton")
+wishBtn.Size = UDim2.new(1, -12, 0, 26)
+wishBtn.Position = UDim2.fromOffset(6, 36)
+wishBtn.BackgroundColor3 = Color3.fromRGB(50, 50, 62)
+wishBtn.Font = Enum.Font.GothamSemibold
+wishBtn.TextSize = 11
+wishBtn.TextColor3 = Color3.fromRGB(235, 235, 235)
+wishBtn.Text = "Wish Spam: DISEMBUNYIKAN"
+wishBtn.Parent = bar
+Instance.new("UICorner", wishBtn).CornerRadius = UDim.new(0, 6)
+
+local scanBtn = Instance.new("TextButton")
+scanBtn.Size = UDim2.new(1, -12, 0, 24)
+scanBtn.Position = UDim2.fromOffset(6, 66)
+scanBtn.BackgroundColor3 = Color3.fromRGB(65, 55, 95)
+scanBtn.Font = Enum.Font.GothamBold
+scanBtn.TextSize = 11
+scanBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+scanBtn.Text = "SCAN UI KOS & ORDER SEKARANG"
+scanBtn.Parent = bar
+Instance.new("UICorner", scanBtn).CornerRadius = UDim.new(0, 6)
+
+pauseBtn.MouseButton1Click:Connect(function()
+	TRACKING_PAUSED = not TRACKING_PAUSED
+	if TRACKING_PAUSED then
+		pauseBtn.Text = "TRACKER: PAUSE (KLIK AKTIFKAN)"
+		pauseBtn.BackgroundColor3 = Color3.fromRGB(165, 50, 50)
+	else
+		pauseBtn.Text = "TRACKER: AKTIF (KLIK PAUSE)"
+		pauseBtn.BackgroundColor3 = Color3.fromRGB(45, 130, 75)
+	end
+end)
+
+wishBtn.MouseButton1Click:Connect(function()
+	SHOW_NOISY_WISH = not SHOW_NOISY_WISH
+	wishBtn.Text = SHOW_NOISY_WISH and "Wish Spam: DITAMPILKAN" or "Wish Spam: DISEMBUNYIKAN"
+end)
+
+scanBtn.MouseButton1Click:Connect(function()
+	print("========== SCAN UI KOS & ORDER ==========")
+	local count = 0
+	for _, d in ipairs(playerGui:GetDescendants()) do
+		if d:IsDescendantOf(bar) then continue end
+		if d:IsA("TextLabel") or d:IsA("TextButton") then
+			local low = string.lower(tostring(d.Text))
+			if string.find(low, "kos", 1, true)
+				or string.find(low, "klaim", 1, true)
+				or string.find(low, "kamar", 1, true)
+				or string.find(low, "antar", 1, true)
+				or string.find(low, "pesanan", 1, true)
+				or string.find(low, "sp-", 1, true)
+				or string.find(low, "unit-", 1, true) then
+				count += 1
+				print(string.format("[UI HIT] Text=%q | Name=%s | Visible=%s | Path=%s", tostring(d.Text), d.Name, tostring(d.Visible), d:GetFullName()))
+			end
+		end
+	end
+	print("Total UI hit: " .. count)
+	print("=========================================")
+end)
