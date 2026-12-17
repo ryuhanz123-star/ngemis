@@ -1,0 +1,294 @@
+-- Pelacak Fitur & Mekanisme Map + Auto-Salin Clipboard
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+local CONFIG = {
+	AutoCopy = true,
+	MaxLines = 180,
+	ScanPromptInterval = 2.0,
+	CopyDebounce = 0.25,
+}
+
+local logLines = {}
+local seenPrompts = {}
+local seenClickDetectors = {}
+local lastCopyClock = 0
+local lastCopiedText = ""
+
+local function copyToClipboardSafe(text)
+	local now = os.clock()
+	if text == lastCopiedText and (now - lastCopyClock) < CONFIG.CopyDebounce then
+		return false
+	end
+	lastCopiedText = text
+	lastCopyClock = now
+
+	local fn = setclipboard or toclipboard or set_clipboard or (Clipboard and Clipboard.set)
+	if typeof(fn) == "function" then
+		pcall(fn, text)
+		return true
+	end
+	return false
+end
+
+-- ==========================================
+-- UI PELACAK RINGKAS + KOTAK TEKS FALLBACK
+-- ==========================================
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "MapTrackerAutoCopyGui"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = playerGui
+
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Size = UDim2.fromOffset(145, 28)
+toggleBtn.Position = UDim2.new(0, 14, 0, 120)
+toggleBtn.BackgroundColor3 = Color3.fromRGB(30, 30, 42)
+toggleBtn.Font = Enum.Font.GothamBold
+toggleBtn.TextSize = 11
+toggleBtn.TextColor3 = Color3.new(1, 1, 1)
+toggleBtn.Text = "PELACAK: BUKA"
+toggleBtn.Parent = screenGui
+Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 6)
+
+local panel = Instance.new("Frame")
+panel.Size = UDim2.fromOffset(310, 250)
+panel.Position = UDim2.new(0, 14, 0, 154)
+panel.BackgroundColor3 = Color3.fromRGB(18, 18, 24)
+panel.BorderSizePixel = 0
+panel.Active = true
+panel.Draggable = true
+panel.Visible = true
+panel.Parent = screenGui
+Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 8)
+
+local autoCopyBtn = Instance.new("TextButton")
+autoCopyBtn.Size = UDim2.new(0.48, -10, 0, 26)
+autoCopyBtn.Position = UDim2.fromOffset(8, 8)
+autoCopyBtn.Font = Enum.Font.GothamBold
+autoCopyBtn.TextSize = 10
+autoCopyBtn.TextColor3 = Color3.new(1, 1, 1)
+autoCopyBtn.Parent = panel
+Instance.new("UICorner", autoCopyBtn).CornerRadius = UDim.new(0, 6)
+
+local copyNowBtn = Instance.new("TextButton")
+copyNowBtn.Size = UDim2.new(0.26, -6, 0, 26)
+copyNowBtn.Position = UDim2.new(0.48, 2, 0, 8)
+copyNowBtn.BackgroundColor3 = Color3.fromRGB(45, 95, 165)
+copyNowBtn.Font = Enum.Font.GothamBold
+copyNowBtn.TextSize = 10
+copyNowBtn.TextColor3 = Color3.new(1, 1, 1)
+copyNowBtn.Text = "SALIN"
+copyNowBtn.Parent = panel
+Instance.new("UICorner", copyNowBtn).CornerRadius = UDim.new(0, 6)
+
+local clearBtn = Instance.new("TextButton")
+clearBtn.Size = UDim2.new(0.26, -6, 0, 26)
+clearBtn.Position = UDim2.new(0.74, 2, 0, 8)
+clearBtn.BackgroundColor3 = Color3.fromRGB(140, 42, 42)
+clearBtn.Font = Enum.Font.GothamBold
+clearBtn.TextSize = 10
+clearBtn.TextColor3 = Color3.new(1, 1, 1)
+clearBtn.Text = "HAPUS"
+clearBtn.Parent = panel
+Instance.new("UICorner", clearBtn).CornerRadius = UDim.new(0, 6)
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(1, -16, 0, 18)
+statusLabel.Position = UDim2.fromOffset(8, 38)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Font = Enum.Font.GothamSemibold
+statusLabel.TextSize = 10
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.TextColor3 = Color3.fromRGB(175, 225, 185)
+statusLabel.Text = "Siap melacak remote, prompt & interaksi map..."
+statusLabel.Parent = panel
+
+local logBox = Instance.new("TextBox")
+logBox.Size = UDim2.new(1, -16, 1, -64)
+logBox.Position = UDim2.fromOffset(8, 58)
+logBox.BackgroundColor3 = Color3.fromRGB(12, 12, 16)
+logBox.ClearTextOnFocus = false
+logBox.MultiLine = true
+logBox.TextEditable = false
+logBox.TextXAlignment = Enum.TextXAlignment.Left
+logBox.TextYAlignment = Enum.TextYAlignment.Top
+logBox.TextWrapped = true
+logBox.Font = Enum.Font.Code
+logBox.TextSize = 10
+logBox.TextColor3 = Color3.fromRGB(220, 220, 235)
+logBox.Text = ""
+logBox.Parent = panel
+Instance.new("UICorner", logBox).CornerRadius = UDim.new(0, 6)
+
+local function refreshTrackerUI()
+	if CONFIG.AutoCopy then
+		autoCopyBtn.Text = "AUTO SALIN: ON"
+		autoCopyBtn.BackgroundColor3 = Color3.fromRGB(36, 140, 68)
+	else
+		autoCopyBtn.Text = "AUTO SALIN: OFF"
+		autoCopyBtn.BackgroundColor3 = Color3.fromRGB(115, 50, 50)
+	end
+	toggleBtn.Text = panel.Visible and "PELACAK: TUTUP" or "PELACAK: BUKA"
+end
+
+local function formatArgs(args)
+	local parts = {}
+	for i = 1, #args do
+		local v = args[i]
+		if typeof(v) == "Instance" then
+			table.insert(parts, v:GetFullName())
+		elseif typeof(v) == "table" then
+			local inner = {}
+			local count = 0
+			for tk, tv in pairs(v) do
+				count += 1
+				if count <= 6 then
+					table.insert(inner, tostring(tk) .. "=" .. tostring(tv))
+				end
+			end
+			if count > 6 then
+				table.insert(inner, "..." .. tostring(count - 6) .. " more")
+			end
+			table.insert(parts, "{" .. table.concat(inner, ", ") .. "}")
+		elseif typeof(v) == "string" then
+			table.insert(parts, string.format("%q", v))
+		else
+			table.insert(parts, tostring(v))
+		end
+	end
+	return table.concat(parts, ", ")
+end
+
+local function pushLog(line)
+	table.insert(logLines, line)
+	while #logLines > CONFIG.MaxLines do
+		table.remove(logLines, 1)
+	end
+
+	local fullText = table.concat(logLines, "\n")
+	logBox.Text = fullText
+
+	if CONFIG.AutoCopy then
+		local copied = copyToClipboardSafe(fullText)
+		statusLabel.Text = copied
+			and ("Auto-salin aktif (" .. #logLines .. " baris)")
+			or ("Log update (" .. #logLines .. " baris) - pakai tombol SALIN")
+	else
+		statusLabel.Text = "Auto-salin OFF (" .. #logLines .. " baris)"
+	end
+end
+
+toggleBtn.MouseButton1Click:Connect(function()
+	panel.Visible = not panel.Visible
+	refreshTrackerUI()
+end)
+
+autoCopyBtn.MouseButton1Click:Connect(function()
+	CONFIG.AutoCopy = not CONFIG.AutoCopy
+	refreshTrackerUI()
+	if CONFIG.AutoCopy and #logLines > 0 then
+		copyToClipboardSafe(table.concat(logLines, "\n"))
+	end
+end)
+
+copyNowBtn.MouseButton1Click:Connect(function()
+	local txt = table.concat(logLines, "\n")
+	local ok = copyToClipboardSafe(txt)
+	statusLabel.Text = ok and "Tersalin ke clipboard!" or "Klik teks di bawah lalu pilih Salin"
+end)
+
+clearBtn.MouseButton1Click:Connect(function()
+	table.clear(logLines)
+	lastCopiedText = ""
+	logBox.Text = ""
+	statusLabel.Text = "Log dibersihkan"
+end)
+
+-- ==========================================
+-- HOOK REMOTE KELUAR / MASUK (JIKA DIDUKUNG EXECUTOR)
+-- ==========================================
+local function attachRemoteListeners(root)
+	if not root then return end
+	for _, desc in ipairs(root:GetDescendants()) do
+		if desc:IsA("RemoteEvent") then
+			pcall(function()
+				desc.OnClientEvent:Connect(function(...)
+					pushLog(string.format("[RECV <- %s] %s", desc.Name, formatArgs({ ... })))
+				end)
+			end)
+		end
+	end
+end
+
+attachRemoteListeners(ReplicatedStorage)
+ReplicatedStorage.DescendantAdded:Connect(function(desc)
+	if desc:IsA("RemoteEvent") then
+		pcall(function()
+			desc.OnClientEvent:Connect(function(...)
+				pushLog(string.format("[RECV <- %s] %s", desc.Name, formatArgs({ ... })))
+			end)
+		end)
+	end
+end)
+
+if typeof(hookmetamethod) == "function" and typeof(getnamecallmethod) == "function" then
+	local oldNamecall
+	oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+		local method = getnamecallmethod()
+		if typeof(self) == "Instance" and (method == "FireServer" or method == "InvokeServer") then
+			local args = { ... }
+			task.defer(function()
+				pushLog(string.format("[SEND -> %s:%s] %s", self.Name, method, formatArgs(args)))
+			end)
+		end
+		return oldNamecall(self, ...)
+	end)
+end
+
+-- ==========================================
+-- PELACAK PROXIMITYPROMPT & CLICKDETECTOR DI WORKSPACE
+-- ==========================================
+ProximityPromptService.PromptTriggered:Connect(function(prompt, who)
+	if who == player then
+		pushLog(string.format(
+			"[PROMPT] Action=%q | Object=%q | Parent=%s",
+			tostring(prompt.ActionText),
+			tostring(prompt.ObjectText),
+			prompt.Parent and prompt.Parent:GetFullName() or "nil"
+		))
+	end
+end)
+
+task.spawn(function()
+	while true do
+		task.wait(CONFIG.ScanPromptInterval)
+		for _, obj in ipairs(workspace:GetDescendants()) do
+			if obj:IsA("ProximityPrompt") and obj.Enabled and not seenPrompts[obj] then
+				seenPrompts[obj] = true
+				pushLog(string.format(
+					"[NEW_PROMPT] Act=%q | Obj=%q | DistMax=%.1f | Path=%s",
+					tostring(obj.ActionText),
+					tostring(obj.ObjectText),
+					obj.MaxActivationDistance,
+					obj.Parent and obj.Parent:GetFullName() or "nil"
+				))
+			elseif obj:IsA("ClickDetector") and not seenClickDetectors[obj] then
+				seenClickDetectors[obj] = true
+				pcall(function()
+					obj.MouseClick:Connect(function(plr)
+						if plr == player then
+							pushLog("[CLICK] " .. (obj.Parent and obj.Parent:GetFullName() or obj:GetFullName()))
+						end
+					end)
+				end)
+			end
+		end
+	end
+end)
+
+pushLog("[INIT] Pelacak map & auto-salin aktif")
+refreshTrackerUI()
